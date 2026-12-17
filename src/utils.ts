@@ -38,7 +38,7 @@ function moveHomeEndCaret(e: KeyboardEvent): void {
   const value = el.value;
   let next: number;
   if (e.key === "Home") {
-    next = value.lastIndexOf("\n", active - 1) + 1;
+    next = active === 0 ? 0 : value.lastIndexOf("\n", active - 1) + 1;
   } else {
     const nl = value.indexOf("\n", active);
     next = nl === -1 ? value.length : nl;

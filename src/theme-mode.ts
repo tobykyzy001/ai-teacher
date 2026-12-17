@@ -76,10 +76,8 @@ export function isDarkTheme(key: ThemeKey, systemDark: boolean): boolean {
 
 /**
  * 把主题写进 <html data-theme>。
- * light 时移除属性（回到 :root 默认值），其余写法与 style.css 的选择器一致。
+ * 始终显式写属性，light 不会在系统深色模式下误命中 system 的媒体查询。
  */
 export function applyThemeToDom(key: ThemeKey): void {
-  const root = document.documentElement;
-  if (key === "light") root.removeAttribute("data-theme");
-  else root.setAttribute("data-theme", key);
+  document.documentElement.setAttribute("data-theme", key);
 }

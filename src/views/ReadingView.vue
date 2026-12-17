@@ -91,8 +91,8 @@
             </div>
 
             <!-- 阅读设置：Apple 图书风（主题 + 字号）；手机默认收起，Aa 圆钮展开。
-                 返回书库不设独立按钮——侧栏「书架」已是常驻导航，
-                 阅读页再放一个语义重复的 ‹ 圆钮只会跟 Aa 挤在一起 -->
+                 桌面走常驻侧栏；手机无底部 Tab，由对称的返回钮提供出口 -->
+            <button class="back-fab glass-control mat-press" title="返回" aria-label="返回" @click="goBack">‹</button>
             <button
               class="aa-fab glass-control mat-press"
               title="阅读设置"
@@ -188,84 +188,18 @@
         </div>
 
         <div v-if="!isNarrow" class="ai-col">
-          <n-card title="AI 领读" class="section">
-            <template #header-extra>
-              <n-button
-                v-if="(session || explainText) && !reading"
-                text
-                size="small"
-                @click="startReading"
-              >
-                重新领读
-              </n-button>
-            </template>
-            <div v-if="reading && !explainText" class="center-box small-pad">
-              <n-spin size="medium" />
-              <span class="muted">AI 伴读正在为你领读本章…</span>
-            </div>
-            <template v-else>
-              <n-alert v-if="readError" type="error" title="领读失败">
-                <div>{{ readError }}</div>
-                <n-button size="small" class="retry-btn" @click="startReading">重试</n-button>
-              </n-alert>
-              <template v-if="session || explainText">
-                <div v-if="session && session.knowledge_points.length > 0" class="kp-row">
-                  <n-tag
-                    v-for="kp in session.knowledge_points"
-                    :key="kp"
-                    type="info"
-                    size="small"
-                    round
-                    :bordered="false"
-                  >
-                    {{ kp }}
-                  </n-tag>
-                </div>
-                <div class="md" v-html="explanationHtml"></div>
-                <div v-if="reading" class="stream-hint muted small">AI 伴读正在领读本章…</div>
-              </template>
-              <div v-else-if="!readError" class="center-box small-pad">
-                <span class="muted">让 AI 伴读带你通读整章，梳理脉络、划出重点</span>
-                <n-button type="primary" @click="startReading">开始领读</n-button>
-              </div>
-            </template>
-          </n-card>
-
-          <n-card title="答疑" class="section">
-            <div class="ask-row">
-              <n-input
-                v-model:value="question"
-                type="textarea"
-                :autosize="{ minRows: 1, maxRows: 4 }"
-                placeholder="就本章内容向 AI 伴读提问…"
-                :disabled="asking"
-              />
-              <n-button
-                type="primary"
-                :loading="asking"
-                @mousedown="commitComposingInput"
-                @click="onAsk"
-              >
-                提问
-              </n-button>
-            </div>
-            <div v-if="history.length > 0" class="qa-list">
-              <div v-for="(qa, i) in history" :key="i" class="qa-item">
-                <div class="qa-q"><span class="qa-tag">问</span>{{ qa.q }}</div>
-                <div class="qa-a">
-                  <span class="qa-tag ai">答</span>
-                  <div class="qa-a-body">
-                    <div v-if="qa.html" class="md" v-html="qa.html"></div>
-                    <div v-else-if="!qa.error" class="qa-typing">
-                      <n-spin size="small" />
-                      <span class="muted small">AI 伴读正在思考…</span>
-                    </div>
-                    <div v-if="qa.error" class="qa-error small">提问失败：{{ qa.error }}</div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </n-card>
+          <AiAssistantPanel
+            :session="session"
+            :reading="reading"
+            :read-error="readError"
+            :explain-text="explainText"
+            :explanation-html="explanationHtml"
+            v-model:question="question"
+            :asking="asking"
+            :history="history"
+            @start-reading="startReading"
+            @ask="onAsk"
+          />
         </div>
       </div>
     </template>
@@ -282,84 +216,18 @@
     >
       <n-drawer-content title="学习助手" closable body-content-style="padding: 12px">
         <div class="ai-col">
-          <n-card title="AI 领读" class="section">
-            <template #header-extra>
-              <n-button
-                v-if="(session || explainText) && !reading"
-                text
-                size="small"
-                @click="startReading"
-              >
-                重新领读
-              </n-button>
-            </template>
-            <div v-if="reading && !explainText" class="center-box small-pad">
-              <n-spin size="medium" />
-              <span class="muted">AI 伴读正在为你领读本章…</span>
-            </div>
-            <template v-else>
-              <n-alert v-if="readError" type="error" title="领读失败">
-                <div>{{ readError }}</div>
-                <n-button size="small" class="retry-btn" @click="startReading">重试</n-button>
-              </n-alert>
-              <template v-if="session || explainText">
-                <div v-if="session && session.knowledge_points.length > 0" class="kp-row">
-                  <n-tag
-                    v-for="kp in session.knowledge_points"
-                    :key="kp"
-                    type="info"
-                    size="small"
-                    round
-                    :bordered="false"
-                  >
-                    {{ kp }}
-                  </n-tag>
-                </div>
-                <div class="md" v-html="explanationHtml"></div>
-                <div v-if="reading" class="stream-hint muted small">AI 伴读正在领读本章…</div>
-              </template>
-              <div v-else-if="!readError" class="center-box small-pad">
-                <span class="muted">让 AI 伴读带你通读整章，梳理脉络、划出重点</span>
-                <n-button type="primary" @click="startReading">开始领读</n-button>
-              </div>
-            </template>
-          </n-card>
-
-          <n-card title="答疑" class="section">
-            <div class="ask-row">
-              <n-input
-                v-model:value="question"
-                type="textarea"
-                :autosize="{ minRows: 1, maxRows: 4 }"
-                placeholder="就本章内容向 AI 伴读提问…"
-                :disabled="asking"
-              />
-              <n-button
-                type="primary"
-                :loading="asking"
-                @mousedown="commitComposingInput"
-                @click="onAsk"
-              >
-                提问
-              </n-button>
-            </div>
-            <div v-if="history.length > 0" class="qa-list">
-              <div v-for="(qa, i) in history" :key="i" class="qa-item">
-                <div class="qa-q"><span class="qa-tag">问</span>{{ qa.q }}</div>
-                <div class="qa-a">
-                  <span class="qa-tag ai">答</span>
-                  <div class="qa-a-body">
-                    <div v-if="qa.html" class="md" v-html="qa.html"></div>
-                    <div v-else-if="!qa.error" class="qa-typing">
-                      <n-spin size="small" />
-                      <span class="muted small">AI 伴读正在思考…</span>
-                    </div>
-                    <div v-if="qa.error" class="qa-error small">提问失败：{{ qa.error }}</div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </n-card>
+          <AiAssistantPanel
+            :session="session"
+            :reading="reading"
+            :read-error="readError"
+            :explain-text="explainText"
+            :explanation-html="explanationHtml"
+            v-model:question="question"
+            :asking="asking"
+            :history="history"
+            @start-reading="startReading"
+            @ask="onAsk"
+          />
         </div>
       </n-drawer-content>
     </n-drawer>
@@ -420,6 +288,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import { navigateBackWithFallback } from "../router";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   NAlert,
@@ -437,7 +306,10 @@ import {
 } from "naive-ui";
 import { api, type ChapterContent, type ChapterSegment, type ReadingSession, type UnitStatus } from "../api";
 import { commitComposingInput, errText } from "../utils";
-import { clearSearchMarks, findSearchRange } from "../search-jump";
+import { rememberReading } from "../last-reading";
+import { clearSearchMarks, findSearchHitRange } from "../search-jump";
+import { contentBlocks, renderMarkdown, type ContentBlock } from "../markdown";
+import AiAssistantPanel from "../components/AiAssistantPanel.vue";
 import { useThemeStore } from "../stores/theme";
 import { THEME_OPTIONS } from "../theme-mode";
 
@@ -446,12 +318,6 @@ interface QA {
   rawText: string;
   html: string;
   error: string | null;
-}
-
-interface ContentBlock {
-  img?: { alt: string; name: string };
-  text?: string;
-  html?: string;
 }
 
 interface SegmentBlocks {
@@ -480,6 +346,8 @@ const focusUnitId = computed(() => Number(route.query.focus));
 const chapter = ref<ChapterContent | null>(null);
 const loading = ref(false);
 const error = ref<string | null>(null);
+// 章级异步请求隔代：翻章/卸载后，旧请求的任何回调均不得写入新状态。
+let chapterGen = 0;
 
 // —— 阅读偏好：主题走全局 store（与设置页同一份），这里只管阅读页特有的字号 ——
 // 说明：主题曾经是阅读页私有的（4 套硬编码色 + 只在正文生效），现已提升为全局：
@@ -534,10 +402,12 @@ const question = ref("");
 // 手机端结构开关：正文纯净，闯关/AI 收抽屉（≥821px 时保持桌面双列结构）
 const isNarrow = ref(window.innerWidth <= 820);
 const assistantOpen = ref(false);
+const windowHeight = ref(window.innerHeight);
 function onNarrowResize(): void {
   isNarrow.value = window.innerWidth <= 820;
+  windowHeight.value = window.innerHeight;
 }
-const drawerHeight = computed(() => Math.round(window.innerHeight * 0.72));
+const drawerHeight = computed(() => Math.round(windowHeight.value * 0.72));
 const asking = ref(false);
 const history = ref<QA[]>([]);
 
@@ -578,34 +448,13 @@ const segmentBlocks = computed<SegmentBlocks[]>(
   () => {
     let sourceOffset = 0;
     return chapter.value?.segments.map((seg) => {
-      const blocks = contentBlocks(seg.content);
+      const blocks = contentBlocks(seg.content, Boolean(chapter.value?.images_dir));
       const startOffset = sourceOffset;
       sourceOffset += Array.from(seg.content).length + 2;
       return { seg, blocks, startOffset, sourceText: seg.content };
     }) ?? [];
   },
 );
-
-function contentBlocks(content: string): ContentBlock[] {
-  const blocks: ContentBlock[] = [];
-  let buf: string[] = [];
-  const flush = (): void => {
-    const text = buf.join("\n");
-    if (text.trim()) blocks.push({ text, html: renderMarkdown(text) });
-    buf = [];
-  };
-  for (const line of content.split("\n")) {
-    const m = line.trim().match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
-    if (m) {
-      flush();
-      blocks.push({ img: { alt: m[1], name: m[2] } });
-    } else {
-      buf.push(line);
-    }
-  }
-  flush();
-  return blocks;
-}
 
 function imgSrc(img: { name: string }): string {
   const dir = chapter.value?.images_dir;
@@ -626,7 +475,17 @@ async function locateSearchHit(): Promise<void> {
   await nextTick();
   if (generation !== searchJumpGeneration) return;
   const anchor = Number(route.query.focus) || Number(route.params.unitId);
-  const range = findSearchRange(unitWrap.value, query, anchor, route.query.titleSearch === "1");
+  const titleSearch = route.query.titleSearch === "1";
+  const item = segmentBlocks.value.find((entry) => entry.seg.unit.id === anchor);
+  const range = findSearchHitRange(
+    unitWrap.value,
+    query,
+    anchor,
+    item?.sourceText,
+    item?.blocks ?? [],
+    Number(route.query.start),
+    titleSearch,
+  );
   if (!range) {
     document.getElementById(`unit-${anchor}`)?.scrollIntoView({ block: "start" });
     message.info("已定位到所在小节");
@@ -660,37 +519,51 @@ const askQuote = ref("");
 const askQuestion = ref("");
 const askRounds = ref<QA[]>([]);
 const askStreaming = ref(false);
+let askGen = 0;
 // 选中原文会整段随提问发给 LLM；超过这个字数只在弹窗里提示，不阻止提问
 const QUOTE_WARN_CHARS = 500;
 const quoteWarn = computed(() => askQuote.value.length > QUOTE_WARN_CHARS);
 
 async function load(): Promise<void> {
+  const gen = ++chapterGen;
   if (invalidId.value) {
     error.value = "无效的单元链接";
     return;
   }
+  const requestedUnitId = unitId.value;
   loading.value = true;
   error.value = null;
   try {
-    chapter.value = await api.getChapterContent(unitId.value);
+    const nextChapter = await api.getChapterContent(requestedUnitId);
+    if (gen !== chapterGen) return;
+    chapter.value = nextChapter;
+    if (nextChapter.segments[0]) rememberReading(route.path, nextChapter.segments[0].unit.book_id);
     await scrollAfterLoad();
+    if (gen !== chapterGen) return;
     // 已有保存的讲解直接展示（不重新生成）；全新章仅在设置开启时自动领读
-    if (chapter.value.saved_session) {
-      session.value = chapter.value.saved_session;
-    } else if (chapter.value.segments.every((s) => s.unit.status === "unread")) {
+    if (nextChapter.saved_session) {
+      session.value = nextChapter.saved_session;
+    } else if (nextChapter.segments.every((s) => s.unit.status === "unread")) {
       const st = await api.getSettings().catch(() => null);
+      if (gen !== chapterGen) return;
       if (st?.auto_start_reading) void startReading();
     }
   } catch (e) {
+    if (gen !== chapterGen) return;
     error.value = errText(e);
     message.error(`加载章节失败：${error.value}`);
   } finally {
-    loading.value = false;
+    if (gen === chapterGen) loading.value = false;
   }
 }
 
 function resetState(): void {
+  chapterGen += 1;
   searchJumpGeneration += 1;
+  reading.value = false;
+  asking.value = false;
+  askStreaming.value = false;
+  loading.value = false;
   chapter.value = null;
   session.value = null;
   explainText.value = "";
@@ -726,6 +599,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  chapterGen += 1;
   searchJumpGeneration += 1;
   document.removeEventListener("mouseup", onDocMouseup);
   document.removeEventListener("mousedown", onDocMousedown);
@@ -745,6 +619,11 @@ async function scrollAfterLoad(): Promise<void> {
   } else {
     pageEl.value?.scrollIntoView({ block: "start" });
   }
+}
+
+function goBack(): void {
+  // 内存路由历史下 window.history 不再反映应用内路由栈：有上一页就回退，栈底兜底到 /library
+  navigateBackWithFallback(router);
 }
 
 function goChapter(targetUnitId: number | null): void {
@@ -778,14 +657,14 @@ let swipeLockedUntil = 0;
 function onWheel(e: WheelEvent): void {
   if (askShow.value || !chapter.value) return;
   if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
-  if (e.timeStamp < swipeLockedUntil) return;
+  if (performance.now() < swipeLockedUntil) return;
   swipeAccX += e.deltaX;
   if (Math.abs(swipeAccX) < SWIPE_WHEEL_THRESHOLD) return;
   const target =
     swipeAccX > 0 ? chapter.value.next_chapter_unit_id : chapter.value.prev_chapter_unit_id;
   swipeAccX = 0;
   if (!target) return;
-  swipeLockedUntil = e.timeStamp + SWIPE_COOLDOWN_MS;
+  swipeLockedUntil = performance.now() + SWIPE_COOLDOWN_MS;
   goChapter(target);
 }
 
@@ -807,33 +686,41 @@ function onTouchEnd(e: TouchEvent): void {
   swipeTouchX = null;
   swipeTouchY = null;
   if (Math.abs(dx) < SWIPE_TOUCH_THRESHOLD || Math.abs(dx) <= Math.abs(dy)) return;
-  if (Date.now() < swipeLockedUntil) return;
+  if (performance.now() < swipeLockedUntil) return;
   const target = dx < 0 ? chapter.value.next_chapter_unit_id : chapter.value.prev_chapter_unit_id;
   if (!target) return;
-  swipeLockedUntil = Date.now() + SWIPE_COOLDOWN_MS;
+  swipeLockedUntil = performance.now() + SWIPE_COOLDOWN_MS;
   goChapter(target);
 }
 
 async function startReading(): Promise<void> {
   if (reading.value || invalidId.value) return;
+  const gen = chapterGen;
+  const requestedUnitId = unitId.value;
   reading.value = true;
   readError.value = null;
   explainText.value = "";
   try {
-    session.value = await api.startChapterReading(unitId.value, (s) => {
+    const nextSession = await api.startChapterReading(requestedUnitId, (s) => {
+      if (gen !== chapterGen) return;
       explainText.value += s;
     });
-    explainText.value = session.value.explanation;
+    if (gen !== chapterGen) return;
+    session.value = nextSession;
+    explainText.value = nextSession.explanation;
     // 章领读会把章内未读小节登记为"在读"，本地同步状态
     chapter.value?.segments.forEach((s) => {
       if (s.unit.status === "unread") s.unit.status = "reading";
     });
   } catch (e) {
+    if (gen !== chapterGen) return;
     readError.value = errText(e);
     message.error(`领读失败：${readError.value}`);
   } finally {
-    reading.value = false;
-    void notifyThinking();
+    if (gen === chapterGen) {
+      reading.value = false;
+      void notifyThinking();
+    }
   }
 }
 
@@ -844,23 +731,30 @@ async function onAsk(): Promise<void> {
     return;
   }
   if (asking.value || invalidId.value) return;
+  const gen = chapterGen;
+  const requestedUnitId = unitId.value;
   const entry = reactive<QA>({ q, rawText: "", html: "", error: null });
   history.value.push(entry);
   question.value = "";
   asking.value = true;
   try {
-    const a = await api.askChapter(unitId.value, q, (s) => {
+    const a = await api.askChapter(requestedUnitId, q, (s) => {
+      if (gen !== chapterGen) return;
       entry.rawText += s;
       entry.html = renderMarkdown(entry.rawText);
     });
+    if (gen !== chapterGen) return;
     entry.rawText = a;
     entry.html = renderMarkdown(a);
   } catch (e) {
+    if (gen !== chapterGen) return;
     entry.error = errText(e);
     message.error(`提问失败：${entry.error}`);
   } finally {
-    asking.value = false;
-    void notifyThinking();
+    if (gen === chapterGen) {
+      asking.value = false;
+      void notifyThinking();
+    }
   }
 }
 
@@ -925,6 +819,8 @@ function openAskModal(): void {
 }
 
 function resetAskModal(): void {
+  askGen += 1;
+  askStreaming.value = false;
   askQuote.value = "";
   askQuestion.value = "";
   askRounds.value = [];
@@ -951,22 +847,34 @@ function resetAskModal(): void {
 
 async function askRound(q: string): Promise<void> {
   if (askStreaming.value || invalidId.value) return;
+  const gen = chapterGen;
+  const modalGen = ++askGen;
+  const requestedUnitId = unitId.value;
+  // 仅传入本次之前已完成的问答；主代理会同步 api.ts 的 history 与 ChatTurn 契约。
+  const completedHistory = askRounds.value
+    .filter((item) => !item.error && item.rawText.trim())
+    .map((item) => ({ question: item.q, answer: item.rawText }));
   const round = reactive<QA>({ q, rawText: "", html: "", error: null });
   askRounds.value.push(round);
   askStreaming.value = true;
   try {
-    const a = await api.askChapterSelection(unitId.value, askQuote.value, q, (s) => {
+    const a = await api.askChapterSelection(requestedUnitId, askQuote.value, q, (s) => {
+      if (gen !== chapterGen || modalGen !== askGen) return;
       round.rawText += s;
       round.html = renderMarkdown(round.rawText);
-    });
+    }, completedHistory);
+    if (gen !== chapterGen || modalGen !== askGen) return;
     round.rawText = a;
     round.html = renderMarkdown(a);
   } catch (e) {
+    if (gen !== chapterGen || modalGen !== askGen) return;
     round.error = errText(e);
     message.error(`提问失败：${round.error}`);
   } finally {
-    askStreaming.value = false;
-    void notifyThinking();
+    if (gen === chapterGen && modalGen === askGen) {
+      askStreaming.value = false;
+      void notifyThinking();
+    }
   }
 }
 
@@ -1005,149 +913,10 @@ function masteryType(mastery: number | null): TagType {
   return mastery !== null && mastery >= 0.8 ? "success" : "warning";
 }
 
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-// 轻量 Markdown 渲染：标题、有序/无序列表、引用、代码块、表格、段落 + 行内粗体/斜体/代码/删除线/链接
-// 输入先整体转义，行内格式在转义后处理，因此对部分（未完整）文本重复渲染也是安全的
-function renderInline(escaped: string): string {
-  let out = escaped;
-  out = out.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  out = out.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
-  out = out.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-  out = out.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  out = out.replace(
-    /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
-  );
-  return out;
-}
-
-// 表格行切成单元格（去掉首尾空列）
-function splitTableRow(line: string): string[] {
-  let row = line;
-  if (row.startsWith("|")) row = row.slice(1);
-  if (row.endsWith("|")) row = row.slice(0, -1);
-  return row.split("|").map((c) => c.trim());
-}
-
-// |---|---| 这类分隔行：只含 |、-、:、空格且至少一个 |
-function isTableSeparator(line: string): boolean {
-  return line.includes("|") && /^[\s|:-]+$/.test(line) && line.includes("-");
-}
-
-function renderMarkdown(src: string): string {
-  const lines = escapeHtml(src).split(/\r?\n/);
-  const out: string[] = [];
-  let list: { type: "ul" | "ol"; items: string[] } | null = null;
-  let para: string[] = [];
-  let code: string[] | null = null;
-  const flushList = (): void => {
-    if (list) {
-      const items = list.items.map((item) => `<li>${item}</li>`).join("");
-      out.push(`<${list.type}>${items}</${list.type}>`);
-      list = null;
-    }
-  };
-  const flushPara = (): void => {
-    if (para.length > 0) {
-      out.push(`<p>${para.join("\n")}</p>`);
-      para = [];
-    }
-  };
-  const flushAll = (): void => {
-    flushList();
-    flushPara();
-  };
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i];
-    const line = raw.trim();
-    if (line.startsWith("```")) {
-      if (code) {
-        out.push(`<pre><code>${code.join("\n")}</code></pre>`);
-        code = null;
-      } else {
-        flushAll();
-        code = [];
-      }
-      continue;
-    }
-    if (code) {
-      code.push(raw);
-      continue;
-    }
-    if (line === "") {
-      flushAll();
-      continue;
-    }
-    if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1].trim())) {
-      flushAll();
-      const header = splitTableRow(line);
-      i += 1;
-      const rows: string[][] = [];
-      while (i + 1 < lines.length) {
-        const next = lines[i + 1].trim();
-        if (next === "" || !next.startsWith("|")) break;
-        rows.push(splitTableRow(next));
-        i += 1;
-      }
-      const thead = `<thead><tr>${header.map((c) => `<th>${renderInline(c)}</th>`).join("")}</tr></thead>`;
-      const tbody = rows
-        .map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`)
-        .join("");
-      out.push(`<table>${thead}${tbody.length > 0 ? `<tbody>${tbody}</tbody>` : ""}</table>`);
-      continue;
-    }
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
-    if (heading) {
-      flushAll();
-      const level = Math.min(heading[1].length + 2, 5);
-      out.push(`<h${level}>${renderInline(heading[2])}</h${level}>`);
-      continue;
-    }
-    // 输入已整体转义，引用符在这里是 &gt;
-    const quote = line.match(/^&gt;\s*(.+)$/);
-    if (quote) {
-      flushAll();
-      out.push(`<blockquote>${renderInline(quote[1])}</blockquote>`);
-      continue;
-    }
-    const bullet = line.match(/^[-*]\s+(.+)$/);
-    if (bullet) {
-      flushPara();
-      if (list?.type !== "ul") {
-        flushList();
-        list = { type: "ul", items: [] };
-      }
-      list.items.push(renderInline(bullet[1]));
-      continue;
-    }
-    const ordered = line.match(/^\d+\s*[.、)]\s*(.+)$/);
-    if (ordered) {
-      flushPara();
-      if (list?.type !== "ol") {
-        flushList();
-        list = { type: "ol", items: [] };
-      }
-      list.items.push(renderInline(ordered[1]));
-      continue;
-    }
-    flushList();
-    para.push(renderInline(line));
-  }
-  if (code) out.push(`<pre><code>${code.join("\n")}</code></pre>`);
-  flushAll();
-  return out.join("");
-}
 </script>
 
 <style scoped>
-mark.native-search {
+:deep(mark.native-search) {
   background: color-mix(in srgb, var(--sys-orange) 32%, transparent);
   color: inherit;
   padding: 0;
@@ -1456,6 +1225,10 @@ mark.native-search {
 }
 
 /* Aa 圆钮：手机端阅读设置入口（Apple Books 的阅读 chrome，功能层 glass） */
+.back-fab {
+  display: none;
+}
+
 .aa-fab {
   display: none;
   position: absolute;
@@ -1480,6 +1253,24 @@ mark.native-search {
 
 /* 手机阅读页沉浸：只留一行居中小标题，章导航隐去（翻页走两侧箭头/滑动），原文拆卡片框 */
 @media (max-width: 820px) {
+  .back-fab {
+    display: flex;
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 15;
+    width: 36px;
+    height: 36px;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    border: none;
+    color: var(--label-2);
+    font-size: var(--text-title2);
+    line-height: 1;
+    cursor: pointer;
+  }
+
   .aa-fab {
     display: block;
   }
@@ -1515,7 +1306,7 @@ mark.native-search {
     flex-direction: row;
     justify-content: center;
     margin: 0 -40px 4px;
-    padding: 40px 16px 8px;
+    padding: 40px 56px 8px;
     /* running head = 大面 chrome 档。
        ⚠ 底边必须是一道**可见**的发丝线：这条栏是满幅贴边的，左右两条竖向边缘
        在屏幕外，唯一能表达"这里有一条浮起来的栏、下面是滚动内容"的就是底边。
@@ -1579,13 +1370,6 @@ mark.native-search {
 .unit-content {
   word-break: break-word;
   padding-right: 6px;
-}
-
-.kp-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  margin-bottom: var(--space-3);
 }
 
 .retry-btn {

@@ -281,6 +281,7 @@ import {
   NSpace,
   NSpin,
   NSwitch,
+  useDialog,
   useMessage,
 } from "naive-ui";
 import { api, type ConnectionTestResult, type LlmSettings } from "../api";
@@ -288,7 +289,6 @@ import type {
   BackupStats,
   LocalStats,
   RemoteSnapshot,
-  SyncResult,
   WebDavSettings,
 } from "../api";
 import { BUILD_HASH, BUILD_TIME, BUILD_VERSION } from "../build-info";
@@ -296,6 +296,11 @@ import { errText } from "../utils";
 import { triggerNow } from "../auto-sync";
 import { useThemeStore } from "../stores/theme";
 import { THEME_OPTIONS } from "../theme-mode";
+import { useLibraryStore } from "../stores/library";
+import { clearLastReading } from "../last-reading";
+
+const dialog = useDialog();
+const library = useLibraryStore();
 
 const message = useMessage();
 
@@ -383,9 +388,7 @@ async function onTest(): Promise<void> {
   testResult.value = null;
   testError.value = null;
   try {
-    // 后端测试的是已保存的设置，先保存当前表单再测试
-    await api.saveSettings({ ...form });
-    testResult.value = await api.testLlmConnection();
+    testResult.value = await api.testLlmConnection({ ...form });
   } catch (e) {
     testError.value = errText(e);
   } finally {
@@ -445,8 +448,6 @@ async function onTestSync(): Promise<void> {
   syncTestResult.value = null;
   syncTestError.value = null;
   try {
-    // 先存再测：后端测的是磁盘上的设置
-    await api.saveSyncSettings({ ...syncForm });
     syncTestResult.value = await api.testSyncConnection({ ...syncForm });
   } catch (e) {
     syncTestError.value = errText(e);
@@ -507,15 +508,28 @@ async function onRestore(s: RemoteSnapshot): Promise<void> {
     `恢复前会自动把本机当前状态另存为 ai_teacher.db.before-restore，恢复错了可以找回。`,
     `确定继续吗？`,
   ];
-  if (!window.confirm(lines.join("\n"))) return;
+  const confirmed = await new Promise<boolean>((resolve) => {
+    dialog.warning({
+      title: "恢复远端备份",
+      content: lines.join("\n"),
+      positiveText: "恢复并覆盖本机数据",
+      negativeText: "取消",
+      onPositiveClick: () => resolve(true),
+      onNegativeClick: () => resolve(false),
+      onClose: () => resolve(false),
+      onMaskClick: () => resolve(false),
+    });
+  });
+  if (!confirmed) return;
 
   restoring.value = s.name;
   try {
     const r = await api.syncRestore({ ...syncForm }, s.name, true);
     message.success(r.message);
     localStats.value = await api.getSyncLocalStats();
-    // 恢复后各页面缓存的数据都过期了，提示用户刷新
-    message.info("数据已替换，请切换到其他页面以加载最新内容", { duration: 5000 });
+    clearLastReading();
+    await library.load(true);
+    message.info("书籍、阅读位置与学习数据已更新", { duration: 5000 });
   } catch (e) {
     message.error(`恢复失败：${errText(e)}`);
   } finally {

@@ -15,6 +15,8 @@
  */
 
 import { api, setWriteHook, type SyncResult } from "./api";
+import { ref } from "vue";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 /** 写操作停止多久后上传。太短会连发，太长会让"退出即关机"丢数据 */
 const DEBOUNCE_MS = 10_000;
@@ -23,8 +25,8 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let running = false;
 let installed = false;
 /** 最近一次自动同步的结果，供界面展示（不弹窗） */
-let lastResult: SyncResult | null = null;
-let lastError: string | null = null;
+const lastResult = ref<SyncResult | null>(null);
+const lastError = ref<string | null>(null);
 
 function schedule(): void {
   if (timer !== null) clearTimeout(timer);
@@ -45,11 +47,11 @@ async function flush(): Promise<void> {
   try {
     const r = await api.syncAutoFlush();
     if (r) {
-      lastResult = r;
-      lastError = null;
+      lastResult.value = r;
+      lastError.value = null;
     }
   } catch (e) {
-    lastError = e instanceof Error ? e.message : String(e);
+    lastError.value = e instanceof Error ? e.message : String(e);
   } finally {
     running = false;
   }
@@ -64,6 +66,21 @@ export function installAutoSync(): void {
   installed = true;
 
   setWriteHook(() => schedule());
+  let closing = false;
+  void getCurrentWindow().onCloseRequested(async (event) => {
+    if (closing) return;
+    closing = true;
+    event.preventDefault();
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      flush(),
+      new Promise<void>((resolve) => { timeout = setTimeout(resolve, 5_000); }),
+    ]);
+    if (timeout !== undefined) clearTimeout(timeout);
+    await getCurrentWindow().close().catch(() => undefined);
+  }).catch(() => undefined);
 
   // 页面卸载（关窗、刷新）时补传。beforeunload 里做异步网络请求可靠性有限，
   // 但 Tauri 的 WebView 会等同步调用返回，实践中足够；同时兜住 HMR 重启。
@@ -86,7 +103,7 @@ export function installAutoSync(): void {
 }
 
 export function getAutoSyncStatus(): { result: SyncResult | null; error: string | null } {
-  return { result: lastResult, error: lastError };
+  return { result: lastResult.value, error: lastError.value };
 }
 
 /** 设置页切换开关后立刻试一次，让用户马上看到是否生效 */

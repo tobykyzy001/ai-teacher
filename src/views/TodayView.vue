@@ -170,7 +170,7 @@
               v-if="result === null"
               type="primary"
               :loading="grading"
-              :disabled="!answer.trim()"
+              @mousedown="commitComposingInput"
               @click="onGrade"
             >
               提交答案
@@ -222,7 +222,7 @@ import {
   type ReviewTask,
   type TodayPlan,
 } from "../api";
-import { errText } from "../utils";
+import { commitComposingInput, errText } from "../utils";
 
 const router = useRouter();
 const message = useMessage();
@@ -293,19 +293,50 @@ function retryTask(): void {
 
 async function onGrade(): Promise<void> {
   const q = task.value?.question;
-  if (!q || grading.value || result.value !== null || !answer.value.trim()) return;
+  const item = task.value?.item;
+  if (!q || !item || grading.value || result.value !== null) return;
+  if (!answer.value.trim()) {
+    message.warning("请先输入答案");
+    return;
+  }
   grading.value = true;
   try {
-    result.value = await api.submitAnswer(q.id, answer.value);
+    // 判分时立即完成复习调度：直接 ESC / 关蒙层也不会留下只判分未调度的状态。
+    const grade = await api.submitAnswer(q.id, answer.value);
+    await api.submitReview(item.id, grade.correct);
+    result.value = grade;
+    try {
+      plan.value = await api.getToday();
+    } catch (e) {
+      message.warning(`复习结果已保存，但列表刷新失败：${errText(e)}`);
+    }
   } catch (e) {
-    message.error(`提交答案失败：${errText(e)}`);
+    message.error(`提交复习结果失败：${errText(e)}`);
   } finally {
     grading.value = false;
   }
 }
 
 function onContinue(): void {
-  if (result.value) void finishItem(result.value.correct);
+  if (!result.value) return;
+  const p = plan.value;
+  const currentId = currentItemId.value;
+  const remaining = p?.due_reviews.filter((r) => r.id !== currentId) ?? [];
+  if (remaining.length > 0) {
+    void loadNextReview(remaining[0].id);
+  } else {
+    reviewShow.value = false;
+    if (p?.due_reviews.length === 0) message.success("复习完成，今日复习已全部完成！");
+  }
+}
+
+async function loadNextReview(itemId: number): Promise<void> {
+  finishing.value = true;
+  try {
+    await loadTask(itemId);
+  } finally {
+    finishing.value = false;
+  }
 }
 
 async function finishItem(passed: boolean): Promise<void> {

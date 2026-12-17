@@ -3,15 +3,29 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 use crate::config::{config_path, ConfigStore};
-use crate::db::{Db, QuestionRow, ReviewRow, UnitRow};
+use crate::db::{resolve_book_path, Db, QuestionRow, ReviewRow, UnitRow};
 use crate::ingest;
 use crate::llm;
 use crate::models::*;
 use crate::scheduler;
 
+type SharedStructureCache = std::sync::Arc<StructureCache>;
+
 pub struct AppState {
     pub db: Db,
     pub app_data_dir: PathBuf,
+    pub sync_lock: tokio::sync::Mutex<()>,
+    pub structure_cache: SharedStructureCache,
+}
+
+pub fn invalidate_structure_cache(state: &State<'_, AppState>, book_id: Option<i64>) {
+    if let Ok(mut cache) = state.structure_cache.lock() {
+        if let Some(id) = book_id {
+            cache.remove(&id);
+        } else {
+            cache.clear();
+        }
+    }
 }
 
 fn today() -> chrono::NaiveDate {
@@ -21,16 +35,8 @@ fn today() -> chrono::NaiveDate {
 /// iOS 每次安装都会换数据容器 UUID：库内绝对路径（content_path/source_path）随之失效。
 /// 不存在时以数据库所在目录（当前 app_data_dir）为根，取路径中 books/ 起的相对段重建。
 fn resolve_data_path(db: &Db, stored: &str) -> PathBuf {
-    let p = Path::new(stored);
-    if p.exists() {
-        return p.to_path_buf();
-    }
-    if let Some(idx) = stored.find("books/") {
-        if let Ok(Some(dir)) = db.data_dir() {
-            return dir.join(&stored[idx..]);
-        }
-    }
-    p.to_path_buf()
+    let data_dir = db.data_dir().ok().flatten();
+    resolve_book_path(data_dir.as_deref(), stored)
 }
 
 fn read_unit_content(db: &Db, unit: &UnitRow) -> Result<String, String> {
@@ -233,13 +239,42 @@ struct ChapterScope {
 }
 
 /// 定位 unit_id 所在章：全书单元按标题推导分组（超长章自动拆段，见 ingest）。
+type StructureCache =
+    std::sync::Mutex<std::collections::HashMap<i64, Vec<(i64, i64, String, usize)>>>;
+
+fn cached_measurement(
+    db: &Db,
+    book_id: i64,
+    rows: &[UnitRow],
+    cache: Option<&StructureCache>,
+) -> Vec<(i64, i64, String, usize)> {
+    if let Some(cached) = cache.and_then(|c| c.lock().ok()?.get(&book_id).cloned()) {
+        return cached;
+    }
+    let measured = measure_book_units(db, book_id, rows);
+    if let Some(cache) = cache {
+        if let Ok(mut cache) = cache.lock() {
+            cache.insert(book_id, measured.clone());
+        }
+    }
+    measured
+}
+
 fn resolve_chapter(db: &Db, unit_id: i64) -> Result<ChapterScope, String> {
+    resolve_chapter_with_cache(db, unit_id, None)
+}
+
+fn resolve_chapter_with_cache(
+    db: &Db,
+    unit_id: i64,
+    cache: Option<&StructureCache>,
+) -> Result<ChapterScope, String> {
     let (unit, book_title) = db
         .get_unit_with_book_title(unit_id)
         .map_err(|e| e.to_string())?
         .ok_or("未找到该单元")?;
     let rows = db.list_unit_rows(unit.book_id).map_err(|e| e.to_string())?;
-    let measured = measure_book_units(db, unit.book_id, &rows);
+    let measured = cached_measurement(db, unit.book_id, &rows, cache);
     let groups = ingest::group_units_into_chapters(&measured);
     let pos = groups
         .iter()
@@ -287,8 +322,25 @@ fn chapter_plain_text(scope: &ChapterScope) -> String {
         .join("\n\n")
 }
 
+pub fn get_chapter_content_impl_cached(
+    db: &Db,
+    unit_id: i64,
+    cache: &StructureCache,
+) -> Result<ChapterContent, String> {
+    get_chapter_content_with_cache(db, unit_id, Some(cache))
+}
+
+#[cfg(test)]
 pub fn get_chapter_content_impl(db: &Db, unit_id: i64) -> Result<ChapterContent, String> {
-    let scope = resolve_chapter(db, unit_id)?;
+    get_chapter_content_with_cache(db, unit_id, None)
+}
+
+pub fn get_chapter_content_with_cache(
+    db: &Db,
+    unit_id: i64,
+    cache: Option<&StructureCache>,
+) -> Result<ChapterContent, String> {
+    let scope = resolve_chapter_with_cache(db, unit_id, cache)?;
     let first_unit_id = scope.units[0].0.id;
     let saved_session = db
         .get_chapter_explanation(first_unit_id)
@@ -385,13 +437,34 @@ async fn ensure_unit_registered(
     Ok(())
 }
 
+pub async fn start_chapter_reading_with_cache(
+    db: &Db,
+    settings: &LlmSettings,
+    unit_id: i64,
+    cache: Option<&StructureCache>,
+    on_explain: &mut (dyn FnMut(&str) + Send),
+) -> Result<ReadingSession, String> {
+    start_chapter_reading_cached_impl(db, settings, unit_id, cache, on_explain).await
+}
+
+#[cfg(test)]
 pub async fn start_chapter_reading_impl(
     db: &Db,
     settings: &LlmSettings,
     unit_id: i64,
     on_explain: &mut (dyn FnMut(&str) + Send),
 ) -> Result<ReadingSession, String> {
-    let scope = resolve_chapter(db, unit_id)?;
+    start_chapter_reading_cached_impl(db, settings, unit_id, None, on_explain).await
+}
+
+async fn start_chapter_reading_cached_impl(
+    db: &Db,
+    settings: &LlmSettings,
+    unit_id: i64,
+    cache: Option<&StructureCache>,
+    on_explain: &mut (dyn FnMut(&str) + Send),
+) -> Result<ReadingSession, String> {
+    let scope = resolve_chapter_with_cache(db, unit_id, cache)?;
     let chapter_text = ingest::cap_llm_input(&chapter_plain_text(&scope), MAX_CHAPTER_LLM_CHARS);
     let prev_ctx = prev_context(db, &scope.units[0].0);
     let explanation = llm::explain_chapter_stream(
@@ -404,10 +477,13 @@ pub async fn start_chapter_reading_impl(
     .await?;
 
     // 章内每个小节幂等登记；单小节失败不拖垮整章领读
-    for (unit, content) in &scope.units {
-        if let Err(e) = ensure_unit_registered(db, settings, unit, content).await {
-            eprintln!("小节「{}」登记失败（忽略）：{e}", unit.title);
-        }
+    for group in scope.units.chunks(3) {
+        futures_util::future::join_all(group.iter().map(|(unit, content)| async move {
+            if let Err(e) = ensure_unit_registered(db, settings, unit, content).await {
+                eprintln!("小节「{}」登记失败（忽略）：{e}", unit.title);
+            }
+        }))
+        .await;
     }
     // 展示用知识点 = 各小节已入库知识点的有序去重并集
     let mut all_kps: Vec<String> = Vec::new();
@@ -437,6 +513,7 @@ pub async fn start_chapter_reading_impl(
     })
 }
 
+#[cfg(test)]
 pub async fn ask_chapter_impl(
     db: &Db,
     settings: &LlmSettings,
@@ -444,7 +521,18 @@ pub async fn ask_chapter_impl(
     question: &str,
     on_delta: &mut (dyn FnMut(&str) + Send),
 ) -> Result<String, String> {
-    let scope = resolve_chapter(db, unit_id)?;
+    ask_chapter_cached_impl(db, settings, unit_id, question, None, on_delta).await
+}
+
+async fn ask_chapter_cached_impl(
+    db: &Db,
+    settings: &LlmSettings,
+    unit_id: i64,
+    question: &str,
+    cache: Option<&StructureCache>,
+    on_delta: &mut (dyn FnMut(&str) + Send),
+) -> Result<String, String> {
+    let scope = resolve_chapter_with_cache(db, unit_id, cache)?;
     let chapter_text = ingest::cap_llm_input(&chapter_plain_text(&scope), MAX_CHAPTER_LLM_CHARS);
     let prev_ctx = prev_context(db, &scope.units[0].0);
     llm::ask_stream(
@@ -457,22 +545,42 @@ pub async fn ask_chapter_impl(
     .await
 }
 
+#[cfg(test)]
 pub async fn ask_chapter_selection_impl(
     db: &Db,
     settings: &LlmSettings,
     unit_id: i64,
     quote: &str,
     question: &str,
+    history: Option<&[llm::ChatTurn]>,
     on_delta: &mut (dyn FnMut(&str) + Send),
 ) -> Result<String, String> {
-    let scope = resolve_chapter(db, unit_id)?;
+    ask_chapter_selection_cached_impl(
+        db, settings, unit_id, quote, question, history, None, on_delta,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ask_chapter_selection_cached_impl(
+    db: &Db,
+    settings: &LlmSettings,
+    unit_id: i64,
+    quote: &str,
+    question: &str,
+    history: Option<&[llm::ChatTurn]>,
+    cache: Option<&StructureCache>,
+    on_delta: &mut (dyn FnMut(&str) + Send),
+) -> Result<String, String> {
+    let scope = resolve_chapter_with_cache(db, unit_id, cache)?;
     let chapter_text = ingest::cap_llm_input(&chapter_plain_text(&scope), MAX_CHAPTER_LLM_CHARS);
     let prev_ctx = prev_context(db, &scope.units[0].0);
-    llm::ask_selection_stream(
+    llm::ask_selection_stream_with_history(
         settings,
         &chapter_text,
         prev_ctx.as_deref(),
         quote,
+        history,
         question,
         on_delta,
     )
@@ -488,7 +596,8 @@ pub async fn generate_quiz_impl(
     if !existing.is_empty() {
         return Ok(existing.iter().map(question_to_public).collect());
     }
-    generate_and_store_questions(db, settings, unit_id).await
+    let drafts = generate_quiz_drafts(db, settings, unit_id).await?;
+    store_initial_questions(db, unit_id, drafts)
 }
 
 /// 重新出题：当前这批题整批退役（只记边界、不删除，错题本/复习重做/作答记录都继续引用旧题），
@@ -499,25 +608,19 @@ pub async fn regenerate_quiz_impl(
     settings: &LlmSettings,
     unit_id: i64,
 ) -> Result<Vec<QuizQuestion>, String> {
-    let unit = db
-        .get_unit(unit_id)
-        .map_err(|e| e.to_string())?
-        .ok_or("未找到该单元")?;
+    let drafts = generate_quiz_drafts(db, settings, unit_id).await?;
     let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    db.retire_questions(unit_id, &at)
+    let questions = db
+        .insert_quiz_batch(unit_id, &drafts, &at)
         .map_err(|e| e.to_string())?;
-    if unit.status == UnitStatus::Done.as_str() || unit.status == UnitStatus::Skipped.as_str() {
-        db.update_unit_progress(unit_id, UnitStatus::Reading.as_str(), None)
-            .map_err(|e| e.to_string())?;
-    }
-    generate_and_store_questions(db, settings, unit_id).await
+    Ok(questions.iter().map(question_to_public).collect())
 }
 
-async fn generate_and_store_questions(
+async fn generate_quiz_drafts(
     db: &Db,
     settings: &LlmSettings,
     unit_id: i64,
-) -> Result<Vec<QuizQuestion>, String> {
+) -> Result<Vec<llm::QuizDraft>, String> {
     let unit = db
         .get_unit(unit_id)
         .map_err(|e| e.to_string())?
@@ -535,31 +638,19 @@ async fn generate_and_store_questions(
         raw = llm::make_quiz(settings, &content, &knowledge_points).await?;
         drafts = llm::normalize_quiz(&raw);
     }
-    let drafts = drafts.ok_or("AI 生成的题目格式不正确，请稍后重试")?;
+    drafts.ok_or_else(|| "AI 生成的题目格式不正确，请稍后重试".to_string())
+}
 
-    let mut questions = Vec::with_capacity(drafts.len());
-    for d in drafts {
-        let id = db
-            .insert_question(
-                unit_id,
-                d.qtype.as_str(),
-                &d.stem,
-                &d.options,
-                &d.answer,
-                &d.explanation,
-                &d.knowledge_point,
-            )
-            .map_err(|e| e.to_string())?;
-        questions.push(QuizQuestion {
-            id,
-            unit_id,
-            qtype: d.qtype,
-            stem: d.stem,
-            options: d.options,
-            knowledge_point: d.knowledge_point,
-        });
-    }
-    Ok(questions)
+fn store_initial_questions(
+    db: &Db,
+    unit_id: i64,
+    drafts: Vec<llm::QuizDraft>,
+) -> Result<Vec<QuizQuestion>, String> {
+    let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let questions = db
+        .insert_quiz_batch(unit_id, &drafts, &at)
+        .map_err(|e| e.to_string())?;
+    Ok(questions.iter().map(question_to_public).collect())
 }
 
 pub async fn submit_answer_impl(
@@ -598,43 +689,17 @@ pub async fn submit_answer_impl(
         }
     };
 
+    let now = today();
     let graded_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    db.insert_attempt(question_id, given_answer, correct, &graded_at)
-        .map_err(|e| e.to_string())?;
-    db.insert_log(&scheduler::due_date(today(), 0), "answer")
-        .map_err(|e| e.to_string())?;
-
-    if !correct {
-        let due = scheduler::due_date(today(), 1);
-        match db
-            .find_review_item_by_question(
-                question.unit_id,
-                &question.knowledge_point,
-                Some(question_id),
-            )
-            .map_err(|e| e.to_string())?
-        {
-            Some(item_id) => {
-                db.reset_review_item_wrong(item_id, &due)
-                    .map_err(|e| e.to_string())?;
-            }
-            None => {
-                db.insert_review_item(
-                    question.unit_id,
-                    &question.knowledge_point,
-                    Some(question_id),
-                    scheduler::INITIAL_EASE,
-                    1,
-                    0,
-                    &due,
-                    "wrong",
-                )
-                .map_err(|e| e.to_string())?;
-            }
-        }
-    }
-
-    maybe_complete_unit(db, question.unit_id)?;
+    db.store_answer(
+        &question,
+        given_answer,
+        correct,
+        &graded_at,
+        &scheduler::due_date(now, 1),
+        &scheduler::due_date(now, 0),
+    )
+    .map_err(|e| e.to_string())?;
 
     Ok(GradeResult {
         correct,
@@ -643,28 +708,19 @@ pub async fn submit_answer_impl(
     })
 }
 
-/// 本单元所有题目都作答过 → 标记完成并计算掌握度（每题取最近一次作答）。
-fn maybe_complete_unit(db: &Db, unit_id: i64) -> Result<(), String> {
-    let total = db.count_questions(unit_id).map_err(|e| e.to_string())?;
-    if total == 0 {
-        return Ok(());
-    }
-    let latest = db.latest_attempts(unit_id).map_err(|e| e.to_string())?;
-    if (latest.len() as i64) < total {
-        return Ok(());
-    }
-    let correct = latest.values().filter(|v| **v).count() as f64;
-    let mastery = correct / total as f64;
-    db.update_unit_progress(unit_id, UnitStatus::Done.as_str(), Some(mastery))
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 fn leading_letter(s: &str) -> Option<char> {
-    s.chars()
-        .next()
-        .filter(|c| c.is_ascii_alphabetic())
-        .map(|c| c.to_ascii_lowercase())
+    let trimmed = s.trim();
+    let mut chars = trimmed.chars();
+    let letter = chars.next()?.to_ascii_lowercase();
+    if !('a'..='d').contains(&letter) {
+        return None;
+    }
+    match chars.next() {
+        None => Some(letter),
+        Some('.' | '．' | '、' | '）' | ')' | ':' | '：') => Some(letter),
+        Some(c) if c.is_whitespace() => Some(letter),
+        _ => None,
+    }
 }
 
 /// 去掉选项开头的 "A." / "A、" 之类的字母前缀。
@@ -756,7 +812,16 @@ pub fn get_unit_content_impl(db: &Db, unit_id: i64) -> Result<UnitContent, Strin
     })
 }
 
+#[cfg(test)]
 pub fn get_book_detail_impl(db: &Db, book_id: i64) -> Result<BookDetail, String> {
+    get_book_detail_cached(db, book_id, None)
+}
+
+pub fn get_book_detail_cached(
+    db: &Db,
+    book_id: i64,
+    cache: Option<&StructureCache>,
+) -> Result<BookDetail, String> {
     let book = db
         .get_book(book_id)
         .map_err(|e| e.to_string())?
@@ -767,7 +832,7 @@ pub fn get_book_detail_impl(db: &Db, book_id: i64) -> Result<BookDetail, String>
         .iter()
         .filter(|u| u.status == UnitStatus::Done || u.status == UnitStatus::Skipped)
         .count() as i64;
-    let measured = measure_book_units(db, book_id, &rows);
+    let measured = cached_measurement(db, book_id, &rows, cache);
     let chapters = ingest::group_units_into_chapters(&measured)
         .into_iter()
         .filter_map(|g| {
@@ -883,7 +948,7 @@ fn streak_days(db: &Db, today: chrono::NaiveDate) -> Result<i64, String> {
             break;
         }
         streak += 1;
-        day = day - chrono::Duration::days(1);
+        day -= chrono::Duration::days(1);
     }
     Ok(streak)
 }
@@ -905,18 +970,8 @@ pub fn start_review_impl(db: &Db, item_id: i64) -> Result<ReviewTask, String> {
 }
 
 pub fn submit_review_impl(db: &Db, item_id: i64, passed: bool) -> Result<(), String> {
-    let row = db
-        .get_review_item(item_id)
-        .map_err(|e| e.to_string())?
-        .ok_or("未找到该复习项")?;
-    let (reps, ease, interval) =
-        scheduler::next_schedule(row.reps, row.ease, row.interval_days, passed);
-    let due = scheduler::due_date(today(), interval);
-    db.update_review_schedule(item_id, reps, ease, interval, &due)
-        .map_err(|e| e.to_string())?;
-    db.insert_log(&scheduler::due_date(today(), 0), "review")
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    db.store_review_result(item_id, passed, today())
+        .map_err(|e| e.to_string())
 }
 
 pub fn get_question_impl(db: &Db, question_id: i64) -> Result<QuizQuestion, String> {
@@ -957,10 +1012,7 @@ pub fn take_thinking_notice() -> Option<String> {
 }
 
 #[tauri::command]
-pub async fn test_llm_connection(
-    state: State<'_, AppState>,
-) -> Result<ConnectionTestResult, String> {
-    let settings = load_settings(&state.app_data_dir);
+pub async fn test_llm_connection(settings: LlmSettings) -> Result<ConnectionTestResult, String> {
     Ok(match llm::ping(&settings).await {
         Ok(()) => ConnectionTestResult {
             ok: true,
@@ -974,17 +1026,27 @@ pub async fn test_llm_connection(
 }
 
 #[tauri::command]
-pub fn import_book(state: State<'_, AppState>, path: String) -> Result<BookSummary, String> {
-    ingest::import_book(&state.db, &state.app_data_dir, &path)
+pub async fn import_book(state: State<'_, AppState>, path: String) -> Result<BookSummary, String> {
+    let db = state.db.clone();
+    let data_dir = state.app_data_dir.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        ingest::import_book(&db, &data_dir, &path).map_err(|e| format!("导入书籍失败：{e}"))
+    })
+    .await
+    .map_err(|e| format!("导入任务失败：{e}"))??;
+    let book_id = summary.id;
+    state.db.mark_books_dirty();
+    invalidate_structure_cache(&state, Some(book_id));
+    Ok(summary)
 }
 
 #[tauri::command]
-pub fn list_books(state: State<'_, AppState>) -> Result<Vec<BookSummary>, String> {
+pub async fn list_books(state: State<'_, AppState>) -> Result<Vec<BookSummary>, String> {
     let mut books = state.db.list_books().map_err(|e| e.to_string())?;
     // 封面不入库：按约定查 books/<id>/cover.*，FASTPATH 直接返回；
     // EPUB 老书首次列到书架时从源文件当场提取补建。
     for b in &mut books {
-        if let Ok(Some(src)) = state.db.book_source_path(b.id) {
+        if let Ok(Some(src)) = state.db.get_book_source_path(b.id) {
             let src_path = resolve_data_path(&state.db, &src);
             b.cover_path =
                 ingest::ensure_book_cover(&state.app_data_dir, b.id, &src_path, &b.format);
@@ -995,18 +1057,31 @@ pub fn list_books(state: State<'_, AppState>) -> Result<Vec<BookSummary>, String
 
 #[tauri::command]
 pub fn remove_book(state: State<'_, AppState>, book_id: i64) -> Result<(), String> {
-    remove_book_impl(&state.db, &state.app_data_dir, book_id)
+    remove_book_impl(&state.db, &state.app_data_dir, book_id)?;
+    state.db.mark_books_dirty();
+    invalidate_structure_cache(&state, Some(book_id));
+    Ok(())
 }
 
 #[tauri::command]
-pub fn get_book_detail(state: State<'_, AppState>, book_id: i64) -> Result<BookDetail, String> {
-    let mut detail = get_book_detail_impl(&state.db, book_id)?;
-    if let Ok(Some(src)) = state.db.book_source_path(book_id) {
-        let src_path = resolve_data_path(&state.db, &src);
-        detail.book.cover_path =
-            ingest::ensure_book_cover(&state.app_data_dir, book_id, &src_path, &detail.book.format);
-    }
-    Ok(detail)
+pub async fn get_book_detail(
+    state: State<'_, AppState>,
+    book_id: i64,
+) -> Result<BookDetail, String> {
+    let db = state.db.clone();
+    let data_dir = state.app_data_dir.clone();
+    let cache = state.structure_cache.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut detail = get_book_detail_cached(&db, book_id, Some(&cache))?;
+        if let Ok(Some(src)) = db.get_book_source_path(book_id) {
+            let src_path = resolve_data_path(&db, &src);
+            detail.book.cover_path =
+                ingest::ensure_book_cover(&data_dir, book_id, &src_path, &detail.book.format);
+        }
+        Ok(detail)
+    })
+    .await
+    .map_err(|e| format!("读取书详情失败：{e}"))?
 }
 
 #[tauri::command]
@@ -1028,30 +1103,36 @@ pub fn set_chapter_skipped(
 }
 
 #[tauri::command]
-pub fn search_book(
+pub async fn search_book(
     state: State<'_, AppState>,
     book_id: i64,
     query: String,
 ) -> Result<Vec<SearchHit>, String> {
-    let rows = state
-        .db
-        .list_unit_rows(book_id)
-        .map_err(|e| e.to_string())?;
-    let titles = book_unit_group_titles(&state.db, book_id, &rows);
-    crate::study::search_book(&state.db, book_id, &query).map(|mut hits| {
-        for hit in &mut hits {
-            if let Some((index, _)) = rows
-                .iter()
-                .enumerate()
-                .find(|(_, row)| row.id == hit.unit_id)
-            {
-                if let Some(title) = titles.get(index) {
-                    hit.chapter_title = title.clone();
+    let db = state.db.clone();
+    let cache = state.structure_cache.clone();
+    tokio::task::spawn_blocking(move || {
+        let rows = db.list_unit_rows(book_id).map_err(|e| e.to_string())?;
+        let titles = cached_measurement(&db, book_id, &rows, Some(&cache))
+            .into_iter()
+            .map(|(_, _, title, _)| title)
+            .collect::<Vec<_>>();
+        crate::study::search_book(&db, book_id, &query).map(|mut hits| {
+            for hit in &mut hits {
+                if let Some((index, _)) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.id == hit.unit_id)
+                {
+                    if let Some(title) = titles.get(index) {
+                        hit.chapter_title = title.clone();
+                    }
                 }
             }
-        }
-        hits
+            hits
+        })
     })
+    .await
+    .map_err(|e| format!("搜索任务失败：{e}"))?
 }
 
 #[tauri::command]
@@ -1098,34 +1179,65 @@ pub fn resplit_unit(
     unit_id: i64,
     target_chars: usize,
 ) -> Result<Vec<Unit>, String> {
-    resplit_unit_impl(&state.db, unit_id, target_chars)
+    let row = state
+        .db
+        .get_unit(unit_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("未找到该单元")?;
+    let out = resplit_unit_impl(&state.db, unit_id, target_chars)?;
+    invalidate_structure_cache(&state, Some(row.book_id));
+    Ok(out)
 }
 
 pub fn resplit_unit_impl(db: &Db, unit_id: i64, target_chars: usize) -> Result<Vec<Unit>, String> {
-    let scope = resolve_chapter(db, unit_id)?;
-    if !db
-        .has_chapter_overrides(scope.units[0].0.book_id)
+    let unit = db
+        .get_unit(unit_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("未找到该单元")?;
+    let rows = db.list_unit_rows(unit.book_id).map_err(|e| e.to_string())?;
+    let titles = book_unit_group_titles(db, unit.book_id, &rows);
+    let index = rows
+        .iter()
+        .position(|row| row.id == unit_id)
+        .ok_or("未找到该单元")?;
+    let chapter_title = titles[index].clone();
+    let snapshot: std::collections::HashMap<i64, String> = if db
+        .has_chapter_overrides(unit.book_id)
         .map_err(|e| e.to_string())?
     {
-        let rows = db
-            .list_unit_rows(scope.units[0].0.book_id)
-            .map_err(|e| e.to_string())?;
-        let snapshot = book_unit_group_titles(db, scope.units[0].0.book_id, &rows)
-            .into_iter()
-            .enumerate()
-            .map(|(index, title)| (rows[index].id, title))
-            .collect();
-        db.save_chapter_snapshot(scope.units[0].0.book_id, &snapshot)
-            .map_err(|e| e.to_string())?;
-    }
+        std::collections::HashMap::new()
+    } else {
+        rows.iter()
+            .zip(titles)
+            .map(|(row, title)| (row.id, title))
+            .collect()
+    };
     let created_at = chrono::Local::now().to_rfc3339();
-    db.resplit_unit(unit_id, &scope.chapter_title, target_chars, &created_at)
-        .map_err(|e| e.to_string())
+    let result = db
+        .resplit_unit(
+            unit_id,
+            &chapter_title,
+            target_chars,
+            &created_at,
+            Some(&snapshot),
+        )
+        .map_err(|e| e.to_string())?;
+    db.mark_books_dirty();
+    Ok(result)
 }
 
 #[tauri::command]
 pub fn undo_resplit(state: State<'_, AppState>, unit_id: i64) -> Result<Vec<Unit>, String> {
-    state.db.undo_resplit(unit_id).map_err(|e| e.to_string())
+    let book_id = state
+        .db
+        .get_unit(unit_id)
+        .ok()
+        .flatten()
+        .map(|unit| unit.book_id);
+    let result = state.db.undo_resplit(unit_id).map_err(|e| e.to_string())?;
+    state.db.mark_books_dirty();
+    invalidate_structure_cache(&state, book_id);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1189,11 +1301,15 @@ pub async fn ask_selection(
 }
 
 #[tauri::command]
-pub fn get_chapter_content(
+pub async fn get_chapter_content(
     state: State<'_, AppState>,
     unit_id: i64,
 ) -> Result<ChapterContent, String> {
-    get_chapter_content_impl(&state.db, unit_id)
+    let db = state.db.clone();
+    let cache = state.structure_cache.clone();
+    tokio::task::spawn_blocking(move || get_chapter_content_impl_cached(&db, unit_id, &cache))
+        .await
+        .map_err(|e| format!("加载章节失败：{e}"))?
 }
 
 #[tauri::command]
@@ -1206,7 +1322,14 @@ pub async fn start_chapter_reading(
     let mut on_explain = |d: &str| {
         let _ = on_progress.send(d.to_string());
     };
-    start_chapter_reading_impl(&state.db, &settings, unit_id, &mut on_explain).await
+    start_chapter_reading_with_cache(
+        &state.db,
+        &settings,
+        unit_id,
+        Some(&state.structure_cache),
+        &mut on_explain,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1220,7 +1343,15 @@ pub async fn ask_chapter(
     let mut on_delta = |d: &str| {
         let _ = on_progress.send(d.to_string());
     };
-    ask_chapter_impl(&state.db, &settings, unit_id, &question, &mut on_delta).await
+    ask_chapter_cached_impl(
+        &state.db,
+        &settings,
+        unit_id,
+        &question,
+        Some(&state.structure_cache),
+        &mut on_delta,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1229,18 +1360,21 @@ pub async fn ask_chapter_selection(
     unit_id: i64,
     quote: String,
     question: String,
+    history: Option<Vec<llm::ChatTurn>>,
     on_progress: tauri::ipc::Channel<String>,
 ) -> Result<String, String> {
     let settings = load_settings(&state.app_data_dir);
     let mut on_delta = |d: &str| {
         let _ = on_progress.send(d.to_string());
     };
-    ask_chapter_selection_impl(
+    ask_chapter_selection_cached_impl(
         &state.db,
         &settings,
         unit_id,
         &quote,
         &question,
+        history.as_deref(),
+        Some(&state.structure_cache),
         &mut on_delta,
     )
     .await
@@ -1346,6 +1480,7 @@ pub async fn sync_upload(
     settings: WebDavSettings,
     with_books: bool,
 ) -> Result<SyncResult, String> {
+    let _guard = state.sync_lock.lock().await;
     let r = if with_books {
         crate::sync::upload_full(&state.db, &state.app_data_dir, &settings).await
     } else {
@@ -1376,6 +1511,7 @@ pub async fn sync_restore(
     key: String,
     backup_current: bool,
 ) -> Result<SyncResult, String> {
+    let _guard = state.sync_lock.lock().await;
     match crate::sync::download_and_restore(
         &state.db,
         &state.app_data_dir,
@@ -1385,11 +1521,14 @@ pub async fn sync_restore(
     )
     .await
     {
-        Ok(message) => Ok(SyncResult {
-            ok: true,
-            message,
-            bytes: 0,
-        }),
+        Ok(message) => {
+            invalidate_structure_cache(&state, None);
+            Ok(SyncResult {
+                ok: true,
+                message,
+                bytes: 0,
+            })
+        }
         Err(e) => Err(e),
     }
 }
@@ -1402,20 +1541,39 @@ pub async fn sync_auto_flush(state: State<'_, AppState>) -> Result<Option<SyncRe
     if !settings.enabled || !settings.is_configured() {
         return Ok(None);
     }
-    if !state.db.take_dirty() {
+    if !state.db.is_dirty() && !state.db.books_dirty() {
         return Ok(None);
     }
-    match crate::sync::upload_db_only(&state.db, &state.app_data_dir, &settings).await {
+    let lock_guard = state.sync_lock.lock().await;
+    if !state.db.is_dirty() && !state.db.books_dirty() {
+        return Ok(None);
+    }
+    let result = if state.db.books_dirty() {
+        crate::sync::upload_with_seq(
+            &state.db,
+            &state.app_data_dir,
+            &settings,
+            crate::sync::PackMode::WithBooks,
+        )
+        .await
+    } else {
+        crate::sync::upload_with_seq(
+            &state.db,
+            &state.app_data_dir,
+            &settings,
+            crate::sync::PackMode::DbOnly,
+        )
+        .await
+    };
+    drop(lock_guard);
+    match result {
         Ok((message, bytes)) => Ok(Some(SyncResult {
             ok: true,
             message,
             bytes,
         })),
-        Err(e) => {
-            // 上传失败要把脏标记放回去，下次还能重试
-            state.db.mark_dirty();
-            Err(e)
-        }
+        // 失败路径没有确认任何序号，原有脏版本自然保留，下次仍会重试。
+        Err(e) => Err(e),
     }
 }
 
@@ -1558,6 +1716,8 @@ mod tests {
             goal.daily_target
         );
         assert_eq!(goal.today_units[0].id, first);
+        let remaining_before = goal.remaining_units;
+        let target_before = goal.daily_target;
 
         // 首次领读：把首个小节推到 reading 并登记今日完成。
         db.update_unit_progress(first, "reading", None).unwrap();
@@ -1566,6 +1726,19 @@ mod tests {
         let plan = get_today_impl(&db).unwrap();
         let goal = &plan.goals[0];
         assert_eq!(goal.completed_today, 1);
+        assert_eq!(
+            goal.remaining_units, remaining_before,
+            "正在学的小节只计一次"
+        );
+        db.update_unit_progress(first, "done", Some(1.0)).unwrap();
+        let goal = get_today_impl(&db).unwrap().goals[0].clone();
+        assert_eq!(
+            goal.remaining_units,
+            remaining_before - 1,
+            "完成后真正从剩余总量扣除"
+        );
+        assert!(goal.completed_today > 0);
+        assert_eq!(goal.daily_target, target_before, "做完题后当日配额不能回缩");
         assert!(
             !goal.today_units.iter().any(|unit| unit.id == first),
             "今天已经开始阅读的小节不应再次出现在配额里，实际 {:?}",
@@ -2312,6 +2485,116 @@ mod tests {
     }
 
     #[test]
+    fn resplit_in_continued_long_chapter_preserves_base_group_and_undo() {
+        let (db, dir, uid) = setup_unit("continued-chapter");
+        let original_book = db.get_unit(uid).unwrap().unwrap().book_id;
+        remove_book_impl(&db, &dir, original_book).unwrap();
+        let book = db
+            .insert_book("续章书", "/tmp/continued-long.md", "md", "today")
+            .unwrap();
+        let mut ids = Vec::new();
+        for index in 0..10 {
+            let file = dir.join(format!("unit_{index}.txt"));
+            std::fs::write(
+                &file,
+                "长章正文".repeat(if index == 0 { 10000 } else { 2000 }),
+            )
+            .unwrap();
+            ids.push(
+                db.insert_unit(
+                    book,
+                    index,
+                    &format!("长章（{}）", index + 1),
+                    file.to_str().unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        let second = ids[1];
+        resplit_unit_impl(&db, second, 1000).unwrap();
+        assert_eq!(
+            db.chapter_titles(book)
+                .unwrap()
+                .values()
+                .collect::<std::collections::HashSet<_>>(),
+            std::collections::HashSet::from([&"长章".to_string()])
+        );
+        assert_eq!(
+            get_chapter_content_impl(&db, second).unwrap().chapter_title,
+            "长章（续）"
+        );
+        db.undo_resplit(second).unwrap();
+        assert_eq!(db.list_units(book).unwrap().len(), 10);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn learning_goal_reset_restarts_today_and_completion_keeps_quota_stable() {
+        let (db, dir, first) = setup_unit("goal-reset-quota");
+        let book = db.get_unit(first).unwrap().unwrap().book_id;
+        db.set_learning_goal(book, 1, "2026-01-01T00:00:00+08:00")
+            .unwrap();
+        let restart = chrono::Local::now().to_rfc3339();
+        db.set_learning_goal(book, 2, &restart).unwrap();
+        assert_eq!(
+            db.get_learning_goal(book).unwrap().unwrap().started_at,
+            restart[..10]
+        );
+        for index in 1..14 {
+            let file = dir.join(format!("unit_{index}.txt"));
+            std::fs::write(&file, "正文").unwrap();
+            db.insert_unit(
+                book,
+                index,
+                &format!("第二章{index}"),
+                file.to_str().unwrap(),
+            )
+            .unwrap();
+        }
+        let target = get_today_impl(&db).unwrap().goals[0].daily_target;
+        db.update_unit_progress(first, "done", Some(1.0)).unwrap();
+        db.record_unit_started(first, book, &scheduler::due_date(today(), 0))
+            .unwrap();
+        assert_eq!(get_today_impl(&db).unwrap().goals[0].daily_target, target);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_quiz_transaction_preserves_old_batch_and_terminal_progress() {
+        let (db, dir, uid) = setup_unit("quiz-atomic-failure");
+        let old = db
+            .insert_question(
+                uid,
+                "mcq",
+                "旧题",
+                &opts(&["A. 甲", "B. 乙", "C. 丙", "D. 丁"]),
+                "A",
+                "解析",
+                "旧知识",
+            )
+            .unwrap();
+        db.update_unit_progress(uid, "done", Some(1.0)).unwrap();
+        let drafts = vec![llm::QuizDraft {
+            qtype: QType::Mcq,
+            stem: "新题".into(),
+            options: opts(&["A. 甲", "B. 乙", "C. 丙", "D. 丁"]),
+            answer: "A".into(),
+            explanation: "解".into(),
+            knowledge_point: "新点".into(),
+        }];
+        assert!(db
+            .insert_quiz_batch(uid, &drafts, "fault-after-new-quiz")
+            .is_err());
+        assert_eq!(
+            db.list_questions(uid).unwrap().first().map(|q| q.id),
+            Some(old)
+        );
+        let unit = db.get_unit(uid).unwrap().unwrap();
+        assert_eq!((unit.status.as_str(), unit.mastery), ("done", Some(1.0)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn mcq_grading_variants() {
         let options = vec![
             "A. 苹果是水果".to_string(),
@@ -2472,7 +2755,7 @@ mod tests {
             }
             writer.finish().unwrap();
         }
-        let path = dir.join("nested.epub");
+        let path = dir.join("source.epub");
         std::fs::write(&path, buf.into_inner()).unwrap();
         path
     }
@@ -2509,7 +2792,7 @@ mod tests {
         assert!(dir
             .join("books")
             .join(summary.id.to_string())
-            .join("nested.epub")
+            .join("source.epub")
             .exists());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2653,6 +2936,7 @@ mod tests {
             ids[1],
             "选中的一段原文",
             "什么意思？",
+            None,
             &mut |_: &str| {},
         )
         .await

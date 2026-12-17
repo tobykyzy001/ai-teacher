@@ -100,7 +100,7 @@
                 </div>
                 <div class="unit-actions">
                   <n-button
-                    v-if="unit.status === 'unread' && unit.mastery === null"
+                    v-if="unit.status === 'unread' && unit.mastery === null && !detail?.resplit_unit_ids.includes(unit.id)"
                     size="small"
                     @click="openResplit(unit)"
                   >拆分</n-button>
@@ -166,7 +166,7 @@
 
     <n-modal v-model:show="resplitShow" preset="card" title="调整小节粒度" :style="{ width: '520px', maxWidth: '92vw' }" :mask-closable="!resplitBusy">
       <p class="muted small">拆分「{{ resplitUnitRow?.title }}」，保留本章连续阅读。已有题目、复习、掌握度或章讲解的小节不能拆分。</p>
-      <n-form-item label="每个小节目的字数（300–5000）">
+      <n-form-item label="目标字数（300–5000）">
         <n-input-number v-model:value="targetChars" :min="300" :max="5000" :step="100" :precision="0" style="width: 100%" />
       </n-form-item>
       <n-space>
@@ -178,6 +178,21 @@
         <n-list-item v-for="title in preview.preview" :key="title">{{ title }}</n-list-item>
       </n-list>
       <p v-if="preview" class="muted small">确认后将产生 {{ preview.unit_count }} 个小节。可通过撤销恢复原正文与标题；新子小节开始学习后不能撤销。</p>
+    </n-modal>
+
+    <n-modal
+      v-model:show="undoShow"
+      preset="card"
+      title="撤销拆分"
+      :style="{ width: '460px', maxWidth: '92vw' }"
+      :mask-closable="!undoBusy"
+      :close-on-esc="!undoBusy"
+    >
+      <p class="small">撤销「{{ undoUnit?.title }}」所属的拆分并恢复原小节吗？仅未学习的新小节才可以撤销。</p>
+      <n-space justify="end" class="undo-actions">
+        <n-button :disabled="undoBusy" @click="undoShow = false">取消</n-button>
+        <n-button type="primary" :loading="undoBusy" @click="confirmUndoResplit">确认撤销</n-button>
+      </n-space>
     </n-modal>
   </div>
 </template>
@@ -380,12 +395,12 @@ function goHit(hit: SearchHit): void {
 
 // ---------- 每书目标 ----------
 const goalShow = ref(false);
-const goalWeeks = ref<number>(4);
+const goalWeeks = ref<number | null>(4);
 const goalBusy = ref(false);
 
 async function saveGoal(): Promise<void> {
   const weeks = goalWeeks.value;
-  if (!Number.isInteger(weeks) || weeks < 1 || weeks > 104) { message.warning("请输入 1–104 的整周数"); return; }
+  if (weeks === null || !Number.isInteger(weeks) || weeks < 1 || weeks > 104) { message.warning("请输入 1–104 的整周数"); return; }
   goalBusy.value = true;
   try { await api.setLearningGoal(bookId.value, weeks); await load(); goalShow.value = false; message.success(`已设定 ${weeks} 周阅读目标，可在「今日学习」查看每日安排`); }
   catch (e) { message.error(`保存目标失败：${errText(e)}`); }
@@ -402,7 +417,7 @@ async function clearGoal(): Promise<void> {
 // ---------- 单小节拆分（后端再次校验历史记录） ----------
 const resplitShow = ref(false);
 const resplitUnitRow = ref<Unit | null>(null);
-const targetChars = ref<number>(1000);
+const targetChars = ref<number | null>(1000);
 const preview = ref<ResplitPreview | null>(null);
 const previewBusy = ref(false);
 const resplitBusy = ref(false);
@@ -414,19 +429,30 @@ function openResplit(unit: Unit): void {
   resplitShow.value = true;
 }
 
+function validTargetChars(): number | null {
+  const value = targetChars.value;
+  if (value === null || !Number.isInteger(value) || value < 300 || value > 5000) {
+    message.warning("请输入 300–5000 的整数目标字数");
+    targetChars.value = null; return null;
+  }
+  return value;
+}
+
 async function loadPreview(): Promise<void> {
-  if (!resplitUnitRow.value) return;
+  const target = validTargetChars();
+  if (!resplitUnitRow.value || target === null) return;
   previewBusy.value = true;
-  try { preview.value = await api.previewResplit(resplitUnitRow.value.id, targetChars.value); }
+  try { preview.value = await api.previewResplit(resplitUnitRow.value.id, target); }
   catch (e) { preview.value = null; message.error(`无法预览：${errText(e)}`); }
   finally { previewBusy.value = false; }
 }
 
 async function commitResplit(): Promise<void> {
-  if (!resplitUnitRow.value || !preview.value) return;
+  const target = validTargetChars();
+  if (!resplitUnitRow.value || !preview.value || target === null) return;
   resplitBusy.value = true;
   try {
-    await api.resplitUnit(resplitUnitRow.value.id, targetChars.value);
+    await api.resplitUnit(resplitUnitRow.value.id, target);
     resplitShow.value = false;
     message.success("小节已拆分，可立即撤销恢复原边界");
     await load();
@@ -434,14 +460,37 @@ async function commitResplit(): Promise<void> {
   finally { resplitBusy.value = false; }
 }
 
-async function undoResplit(unit: Unit): Promise<void> {
-  if (!window.confirm(`撤销「${unit.title}」所属的拆分并恢复原小节吗？仅未学习的新小节才可以撤销。`)) return;
-  try { await api.undoResplit(unit.id); message.success("已恢复原小节"); await load(); }
-  catch (e) { message.error(`撤销失败：${errText(e)}`); }
+const undoShow = ref(false);
+const undoUnit = ref<Unit | null>(null);
+const undoBusy = ref(false);
+
+function undoResplit(unit: Unit): void {
+  undoUnit.value = unit;
+  undoShow.value = true;
+}
+
+async function confirmUndoResplit(): Promise<void> {
+  const unit = undoUnit.value;
+  if (!unit || undoBusy.value) return;
+  undoBusy.value = true;
+  try {
+    await api.undoResplit(unit.id);
+    message.success("已恢复原小节");
+    undoShow.value = false;
+    await load();
+  } catch (e) {
+    message.error(`撤销失败：${errText(e)}`);
+  } finally {
+    undoBusy.value = false;
+  }
 }
 </script>
 
 <style scoped>
+.undo-actions {
+  margin-top: var(--space-5);
+}
+
 .back-btn {
   margin-bottom: var(--space-3);
   font-size: var(--text-footnote);

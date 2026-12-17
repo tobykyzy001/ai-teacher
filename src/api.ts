@@ -246,7 +246,6 @@ function errMsg(e: unknown): string {
 /// 只在**写**命令里登记——读命令不触发同步（尤其 list_books 会顺带补建封面写盘，
 /// 若按"有 IO 就传"判断，用户只是看了眼书架就会把远端覆盖掉）。
 const WRITE_COMMANDS = new Set([
-  "save_settings",
   "import_book",
   "set_learning_goal",
   "delete_learning_goal",
@@ -283,7 +282,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 
 // 流式参数：给定 onDelta 时通过 Channel 接收增量文本，否则不传该参数
 function streamArg(onDelta?: (s: string) => void): Record<string, unknown> {
-  if (!onDelta) return {};
+  if (!onDelta) return { onProgress: new Channel<string>() };
   const ch = new Channel<string>();
   ch.onmessage = onDelta;
   return { onProgress: ch };
@@ -293,7 +292,7 @@ export const api = {
   // 设置
   getSettings: () => call<LlmSettings>("get_settings"),
   saveSettings: (settings: LlmSettings) => call<void>("save_settings", { settings }),
-  testLlmConnection: () => call<ConnectionTestResult>("test_llm_connection"),
+  testLlmConnection: (settings: LlmSettings) => call<ConnectionTestResult>("test_llm_connection", { settings }),
   // 取走一条"模型不支持思考参数"的一次性提示（AI 动作结束后调用）
   takeThinkingNotice: () => call<string | null>("take_thinking_notice"),
 
@@ -327,8 +326,8 @@ export const api = {
     call<ReadingSession>("start_chapter_reading", { unitId, ...streamArg(onDelta) }),
   askChapter: (unitId: number, question: string, onDelta?: (s: string) => void) =>
     call<string>("ask_chapter", { unitId, question, ...streamArg(onDelta) }),
-  askChapterSelection: (unitId: number, quote: string, question: string, onDelta?: (s: string) => void) =>
-    call<string>("ask_chapter_selection", { unitId, quote, question, ...streamArg(onDelta) }),
+  askChapterSelection: (unitId: number, quote: string, question: string, onDelta?: (s: string) => void, history: { question: string; answer: string }[] = []) =>
+    call<string>("ask_chapter_selection", { unitId, quote, question, history, ...streamArg(onDelta) }),
 
   // 无需掌握标记：计入进度、清待复习，可撤销；章级参数传章内任一 unitId（前端用章首节）
   setUnitSkipped: (unitId: number, skipped: boolean) =>

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
+    "test": "vitest run",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -22,6 +23,8 @@
     "@vitejs/plugin-vue": "^5",
     "typescript": "^5",
     "vite": "^5",
-    "vue-tsc": "^2"
+    "happy-dom": "^15.11.7",
+    "vue-tsc": "^2",
+    "vitest": "^2.1.9"
   }
 }

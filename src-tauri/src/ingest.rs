@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -110,11 +111,35 @@ pub fn parse_markdown(text: &str) -> Vec<Chapter> {
         });
     }
 
+    // 值为围栏字符及其长度；CommonMark 闭围栏必须同种且至少与开围栏等长。
+    let mut fence: Option<(char, usize)> = None;
     for line in text.lines() {
-        if line.starts_with("# ") {
+        let trimmed = line.trim_start();
+        let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let marker_len = marker
+            .map(|c| trimmed.chars().take_while(|current| *current == c).count())
+            .unwrap_or(0);
+        let is_fence = marker_len >= 3;
+        if let Some((open_marker, open_len)) = fence {
+            lines.push(line.trim_end());
+            if is_fence
+                && marker == Some(open_marker)
+                && marker_len >= open_len
+                && trimmed[marker_len..].trim().is_empty()
+            {
+                fence = None;
+            }
+            continue;
+        }
+        if is_fence {
+            lines.push(line.trim_end());
+            fence = Some((marker.unwrap(), marker_len));
+            continue;
+        }
+        if let Some(heading) = line.strip_prefix("# ") {
             flush_paragraph(&mut paragraphs, &mut lines);
             push_chapter(&mut chapters, &mut title, &mut paragraphs);
-            title = Some(line[2..].trim().to_string());
+            title = Some(heading.trim().to_string());
         } else if line.trim().is_empty() {
             flush_paragraph(&mut paragraphs, &mut lines);
         } else {
@@ -195,14 +220,44 @@ fn extract_pdf_pages(path: &Path) -> Result<Vec<String>, String> {
     }
 }
 
-fn extract_with_pdf_extract(path: &Path) -> Result<Vec<String>, String> {
-    // 静音这段时间的 panic 输出：库内部的 assert 对用户只是噪音，错误由下方统一提示。
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+/// 字段顺序保证 Drop 时先恢复 hook、再释放全局互斥锁，锁和恢复器一直存活到 catch_unwind 后。
+struct PdfPanicGuard<'a> {
+    restore: Option<PanicHook>,
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl Drop for PdfPanicGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(hook) = self.restore.take() {
+            std::panic::set_hook(hook);
+        }
+    }
+}
+
+static PDF_PANIC_HOOK_LOCK: Mutex<()> = Mutex::new(());
+
+/// 全局 panic hook 的临时替换必须持有同一把锁，且恢复原 hook 也要在锁内完成。
+/// RAII 保证 catch_unwind 返回及提前退出时均会恢复；锁中毒不影响 hook 的临界区。
+fn silence_pdf_panics() -> PdfPanicGuard<'static> {
+    let guard = PDF_PANIC_HOOK_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
+    PdfPanicGuard {
+        restore: Some(previous_hook),
+        _guard: guard,
+    }
+}
+
+fn extract_with_pdf_extract(path: &Path) -> Result<Vec<String>, String> {
+    // 静音这段时间的 panic 输出：库内部的 assert 对用户只是噪音，错误由下方统一提示。
+    let _guard = silence_pdf_panics();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pdf_extract::extract_text_by_pages(path)
     }));
-    std::panic::set_hook(previous_hook);
     match result {
         Ok(Ok(pages)) => Ok(pages),
         Ok(Err(e)) => Err(format!("无法解析 PDF：{e}")),
@@ -211,8 +266,7 @@ fn extract_with_pdf_extract(path: &Path) -> Result<Vec<String>, String> {
 }
 
 fn extract_with_lopdf(path: &Path) -> Result<Vec<String>, String> {
-    let previous_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    let _guard = silence_pdf_panics();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let doc = lopdf::Document::load(path).map_err(|e| format!("无法解析 PDF：{e}"))?;
         let mut pages: Vec<u32> = doc.get_pages().keys().cloned().collect();
@@ -222,7 +276,6 @@ fn extract_with_lopdf(path: &Path) -> Result<Vec<String>, String> {
             .map(|n| Ok(doc.extract_text(&[*n]).unwrap_or_default()))
             .collect::<Result<Vec<_>, String>>()
     }));
-    std::panic::set_hook(previous_hook);
     match result {
         Ok(Ok(pages)) if pages.iter().any(|p| !p.trim().is_empty()) => {
             Ok(pages.iter().map(|p| merge_glyph_runs(p)).collect())
@@ -534,14 +587,14 @@ pub fn parse_epub_grouped(bytes: &[u8]) -> Result<ParsedBook, String> {
         if let Some(href) = opf_data.manifest.get(toc_id) {
             let path = resolve_href(&opf_dir, href);
             if let Some(ncx) = read_zip_text(&mut zip, &path) {
-                parse_ncx(&ncx, &opf_dir, &mut toc, &mut hier);
+                parse_ncx(&ncx, &parent_dir(&path), &mut toc, &mut hier);
             }
         }
     }
     if let Some(href) = &opf_data.nav_href {
         let path = resolve_href(&opf_dir, href);
         if let Some(nav) = read_zip_text(&mut zip, &path) {
-            parse_nav(&nav, &opf_dir, &mut toc, &mut hier);
+            parse_nav(&nav, &parent_dir(&path), &mut toc, &mut hier);
         }
     }
 
@@ -930,7 +983,8 @@ fn parse_ncx(
     hier: &mut HashMap<String, String>,
 ) {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    // 仅忽略标签间纯缩进空白，内嵌 span 两侧的有意义空格必须保留。
+    reader.config_mut().trim_text_start = true;
     let mut buf = Vec::new();
     // 打开的 navPoint 标签栈（嵌套即目录层级）
     let mut stack: Vec<String> = Vec::new();
@@ -967,18 +1021,36 @@ fn parse_ncx(
             Ok(Event::Text(t)) => {
                 if in_label_text {
                     if let Some(top) = stack.last_mut() {
-                        if top.is_empty() {
-                            *top = t.unescape().unwrap_or_default().trim().to_string();
+                        // 文本可能在实体引用或内嵌标签处拆成多个事件，闭合 text 时才算完整。
+                        // `trim_text_start` 只删除标签边空白，不解码嵌套 span 后的实体。
+                        // 保留原文空白，仅在此做项目使用的基础 XML 实体解码。
+                        let raw = String::from_utf8_lossy(t.as_ref());
+                        let text = if raw.trim_start().starts_with('&')
+                            && top.chars().last().is_some_and(|c| !c.is_whitespace())
+                        {
+                            format!(" {raw}")
+                        } else {
+                            raw.into_owned()
                         }
+                        .replace("&amp;", "&")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'");
+                        top.push_str(&text);
                     }
-                    in_label_text = false;
                 }
             }
             Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
                 b"navPoint" => {
                     stack.pop();
                 }
-                b"text" => in_label_text = false,
+                b"text" => {
+                    if let Some(top) = stack.last_mut() {
+                        *top = top.trim().to_string();
+                    }
+                    in_label_text = false;
+                }
                 _ => {}
             },
             Ok(Event::Eof) => break,
@@ -996,11 +1068,12 @@ fn parse_nav(
     hier: &mut HashMap<String, String>,
 ) {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    // 仅忽略标签间纯缩进空白，内嵌 span 两侧的有意义空格必须保留。
+    reader.config_mut().trim_text_start = true;
     let mut buf = Vec::new();
     // <li> 标签栈（目录 nav 中嵌套 <ol> 即层级）
     let mut li_stack: Vec<String> = Vec::new();
-    let mut pending_href: Option<String> = None;
+    let mut pending_link: Option<(String, String)> = None;
     // 只把 epub:type="toc" 的 nav 计入层级；扁平表保持原样全收
     let mut in_toc_nav = false;
     loop {
@@ -1017,46 +1090,65 @@ fn parse_nav(
                 }
                 b"li" => li_stack.push(String::new()),
                 b"a" => {
+                    let mut href = None;
                     for attr in e.attributes().flatten() {
                         if local_name(attr.key.as_ref()) == b"href" {
-                            pending_href = attr.unescape_value().ok().map(|v| v.into_owned());
+                            href = attr.unescape_value().ok().map(|v| v.into_owned());
                         }
                     }
+                    pending_link = href.map(|href| (href, String::new()));
                 }
                 _ => {}
             },
             Ok(Event::Text(t)) => {
-                if let Some(href) = pending_href.take() {
-                    let title = t.unescape().unwrap_or_default().trim().to_string();
-                    if !title.is_empty() {
-                        let path = resolve_href(opf_dir, &href);
-                        toc.entry(path.clone()).or_insert(title.clone());
-                        if in_toc_nav {
-                            if let Some(top) = li_stack.last_mut() {
-                                if top.is_empty() {
-                                    *top = title.clone();
-                                }
-                            }
-                            let root = if li_stack.len() > 1 {
-                                li_stack
-                                    .first()
-                                    .filter(|s| !s.is_empty())
-                                    .cloned()
-                                    .unwrap_or(title)
-                            } else {
-                                title
-                            };
-                            hier.entry(path).or_insert(root);
-                        }
+                if let Some((_, title)) = pending_link.as_mut() {
+                    let raw = String::from_utf8_lossy(t.as_ref());
+                    let text = if raw.trim_start().starts_with('&')
+                        && title.chars().last().is_some_and(|c| !c.is_whitespace())
+                    {
+                        format!(" {raw}")
+                    } else {
+                        raw.into_owned()
                     }
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&apos;", "'");
+                    title.push_str(&text);
                 }
             }
             Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
                 b"li" => {
                     li_stack.pop();
                 }
-                b"a" => pending_href = None,
-                b"nav" => in_toc_nav = false,
+                b"a" => {
+                    if let Some((href, raw_title)) = pending_link.take() {
+                        let title = raw_title.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if !title.is_empty() {
+                            let path = resolve_href(opf_dir, &href);
+                            toc.entry(path.clone()).or_insert(title.clone());
+                            if in_toc_nav {
+                                if let Some(top) = li_stack.last_mut() {
+                                    if top.is_empty() {
+                                        *top = title.clone();
+                                    }
+                                }
+                                let root = if li_stack.len() > 1 {
+                                    li_stack
+                                        .first()
+                                        .filter(|s| !s.is_empty())
+                                        .cloned()
+                                        .unwrap_or(title)
+                                } else {
+                                    title
+                                };
+                                hier.entry(path).or_insert(root);
+                            }
+                        }
+                    }
+                }
+                b"nav" if in_toc_nav => in_toc_nav = false,
                 _ => {}
             },
             Ok(Event::Eof) => break,
@@ -1075,6 +1167,8 @@ fn xhtml_to_paragraphs(
 ) -> (Vec<String>, Option<String>) {
     let mut reader = Reader::from_str(html);
     reader.config_mut().trim_text(true);
+    // 单项 XHTML 的异常闭合标签由 skip_depth 防护处理，不因此丢弃余下正文。
+    reader.config_mut().check_end_names = false;
     let mut buf = Vec::new();
     let mut paragraphs: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -1082,6 +1176,7 @@ fn xhtml_to_paragraphs(
     let mut capture_title = false;
     let mut skip_depth = 0i32;
     let mut in_head = false;
+    let mut in_pre = false;
 
     fn collect_img(
         e: &quick_xml::events::BytesStart<'_>,
@@ -1108,7 +1203,7 @@ fn xhtml_to_paragraphs(
             }
         }
         if let Some(name) = register_img(&src, &alt) {
-            flush_paragraph(paragraphs, current);
+            flush_xhtml_paragraph(paragraphs, current, false);
             let alt = alt.replace(['[', ']'], "").replace('\n', " ");
             paragraphs.push(format!("![{}]({name})", alt.trim()));
         }
@@ -1121,33 +1216,64 @@ fn xhtml_to_paragraphs(
                 b"head" => in_head = true,
                 b"title" => capture_title = true,
                 b"body" => in_head = false,
-                b"img" => collect_img(&e, &mut paragraphs, &mut current, register_img),
-                name if is_block_tag(name) => flush_paragraph(&mut paragraphs, &mut current),
+                _ if skip_depth > 0 => {}
+                b"img" if !in_pre => collect_img(&e, &mut paragraphs, &mut current, register_img),
+                b"pre" => {
+                    flush_xhtml_paragraph(&mut paragraphs, &mut current, in_pre);
+                    in_pre = true;
+                    current.push_str("```\n");
+                }
+                name if heading_level_xhtml(name).is_some() => {
+                    flush_xhtml_paragraph(&mut paragraphs, &mut current, in_pre);
+                    if !in_pre {
+                        let level = heading_level_xhtml(name).unwrap();
+                        current.extend(std::iter::repeat_n('#', level));
+                        current.push(' ');
+                    }
+                }
+                name if is_block_tag(name) => {
+                    flush_xhtml_paragraph(&mut paragraphs, &mut current, in_pre)
+                }
                 _ => {}
             },
             Ok(Event::Empty(e)) => {
                 let qname = e.name();
                 let name = local_name(qname.as_ref());
-                if name == b"img" {
+                if skip_depth > 0 {
+                    // style/script 内出现的类标签文本同样不作为正文处理。
+                } else if name == b"img" {
                     collect_img(&e, &mut paragraphs, &mut current, register_img);
                 } else if is_block_tag(name) {
-                    flush_paragraph(&mut paragraphs, &mut current);
+                    flush_xhtml_paragraph(&mut paragraphs, &mut current, in_pre);
                 }
             }
             Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
-                b"style" | b"script" => skip_depth -= 1,
-                b"head" => in_head = false,
+                b"style" | b"script" if skip_depth > 0 => skip_depth = skip_depth.saturating_sub(1),
+                b"head" if in_head => in_head = false,
                 b"title" => capture_title = false,
-                name if is_block_tag(name) => flush_paragraph(&mut paragraphs, &mut current),
+                _ if skip_depth > 0 => {}
+                b"pre" => {
+                    while current.ends_with('\n') {
+                        current.pop();
+                    }
+                    current.push_str("\n```");
+                    flush_xhtml_paragraph(&mut paragraphs, &mut current, true);
+                    in_pre = false;
+                }
+                name if is_block_tag(name) => {
+                    flush_xhtml_paragraph(&mut paragraphs, &mut current, in_pre)
+                }
                 _ => {}
             },
             Ok(Event::Text(t)) => {
                 let text = t.unescape().unwrap_or_default();
-                if !text.trim().is_empty() {
-                    if capture_title {
-                        title.push_str(&text);
-                    } else if skip_depth == 0 && !in_head {
-                        if !current.is_empty() {
+                if capture_title {
+                    title.push_str(&text);
+                } else if skip_depth == 0 && !in_head {
+                    if in_pre {
+                        current.push_str(&text);
+                    } else if !text.trim().is_empty() {
+                        if !current.is_empty() && !current.ends_with(' ') {
                             current.push(' ');
                         }
                         current.push_str(&text);
@@ -1160,7 +1286,7 @@ fn xhtml_to_paragraphs(
         }
         buf.clear();
     }
-    flush_paragraph(&mut paragraphs, &mut current);
+    flush_xhtml_paragraph(&mut paragraphs, &mut current, in_pre);
     let title = title.trim();
     (
         paragraphs,
@@ -1178,6 +1304,30 @@ fn flush_paragraph(paragraphs: &mut Vec<String>, current: &mut String) {
         paragraphs.push(trimmed.to_string());
     }
     current.clear();
+}
+
+fn flush_xhtml_paragraph(paragraphs: &mut Vec<String>, current: &mut String, in_pre: bool) {
+    if in_pre {
+        let trimmed = current.trim_matches('\n');
+        if !trimmed.trim().is_empty() {
+            paragraphs.push(trimmed.to_string());
+        }
+        current.clear();
+    } else {
+        flush_paragraph(paragraphs, current);
+    }
+}
+
+fn heading_level_xhtml(name: &[u8]) -> Option<usize> {
+    match name {
+        b"h1" => Some(1),
+        b"h2" => Some(2),
+        b"h3" => Some(3),
+        b"h4" => Some(4),
+        b"h5" => Some(5),
+        b"h6" => Some(6),
+        _ => None,
+    }
 }
 
 fn is_block_tag(name: &[u8]) -> bool {
@@ -1743,14 +1893,27 @@ pub fn cap_llm_input(text: &str, max_chars: usize) -> String {
 
 /// iOS/macOS 系统文件选择器可能回传 `file:///private/…` 形式的 URL（带协议头、
 /// CJK 等非 ASCII 按 %XX 编码），直接当文件系统路径会判为「文件不存在」。
-/// 统一规范化：剥 `file:` 协议头并做百分号解码。普通路径原样返回。
+/// 统一规范化：仅 `file:` URL 剥协议头并做百分号解码；本地路径中的 `%20` 原样保留。
 fn normalize_import_path(path: &str) -> String {
-    let stripped = path
+    let Some(stripped) = path
         .strip_prefix("file://")
         .or_else(|| path.strip_prefix("file:"))
-        .unwrap_or(path)
-        .to_string();
-    percent_decode(&stripped)
+    else {
+        return path.to_string();
+    };
+    let decoded = percent_decode(stripped);
+    if decoded.as_bytes().first() == Some(&b'/')
+        && decoded
+            .as_bytes()
+            .get(1)
+            .is_some_and(u8::is_ascii_alphabetic)
+        && decoded.as_bytes().get(2) == Some(&b':')
+        && decoded.as_bytes().get(3) == Some(&b'/')
+    {
+        decoded[1..].to_string()
+    } else {
+        decoded
+    }
 }
 
 pub fn import_book(db: &Db, app_data_dir: &Path, path: &str) -> Result<BookSummary, String> {
@@ -1817,7 +1980,12 @@ pub fn import_book(db: &Db, app_data_dir: &Path, path: &str) -> Result<BookSumma
     // iOS 数据容器每次安装换 UUID（绝对路径随之失效）、Inbox/tmp 也会被系统清理，
     // 不拷贝则重装后读时重解析源文件拿不到（章划分降级标题推导）
     if let Some(name) = file_path.file_name() {
-        let copy_path = book_dir.join(name);
+        let source_name = Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| format!("source.{}", ext.to_lowercase()))
+            .unwrap_or_else(|| "source".to_string());
+        let copy_path = book_dir.join(source_name);
         if std::fs::copy(file_path, &copy_path).is_ok() {
             let _ = db.update_book_source_path(book_id, &copy_path.to_string_lossy());
         }
@@ -2061,6 +2229,19 @@ mod tests {
         );
         // 非法百分号序列原样保留
         assert_eq!(normalize_import_path("file:///tmp/a%zz.md"), "/tmp/a%zz.md");
+        // 非 URL 的本地真实文件名不做百分号解码
+        assert_eq!(
+            normalize_import_path("/tmp/literal%20name.md"),
+            "/tmp/literal%20name.md"
+        );
+        assert_eq!(
+            normalize_import_path(r"C:\books\100%20notes.md"),
+            r"C:\books\100%20notes.md"
+        );
+        assert_eq!(
+            normalize_import_path("file:///C:/Users/test/My%20Book.pdf"),
+            "C:/Users/test/My Book.pdf"
+        );
     }
 
     fn content_len(unit: &str) -> usize {
@@ -2098,6 +2279,24 @@ mod tests {
         for unit in &units {
             assert!(unit.text.chars().count() > 100);
         }
+    }
+
+    #[test]
+    fn markdown_fenced_code_does_not_split_chapters_or_paragraphs() {
+        let md = "# 代码章\n\n```python\n# 这是代码注释\n\nprint('still code')\n```\n\n# 下一章\n\n正文。\n";
+        let chapters = parse_markdown(md);
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].title, "代码章");
+        assert_eq!(
+            chapters[0].paragraphs,
+            vec!["```python\n# 这是代码注释\n\nprint('still code')\n```"]
+        );
+        assert_eq!(chapters[1].title, "下一章");
+
+        let tilde = "# 波浪围栏\n\n~~~~text\n# 也不是标题\n\n~~~~\n";
+        let chapters = parse_markdown(tilde);
+        assert_eq!(chapters.len(), 1);
+        assert!(chapters[0].paragraphs[0].contains("\n\n"));
     }
 
     #[test]
@@ -2613,7 +2812,7 @@ mod tests {
         let src = dir
             .join("books")
             .join(summary.id.to_string())
-            .join("with-cover.epub");
+            .join("source.epub");
         let rebuilt = ensure_book_cover(&dir, summary.id, &src, "epub").expect("应补建封面");
         assert_eq!(rebuilt, cover_file.to_string_lossy());
         // 已有封面时直接命中 FASTPATH，不重提取
@@ -2649,6 +2848,26 @@ mod tests {
         assert!(chapters[0].paragraphs[0].contains("讲述起点"));
         // style 内容不进入正文
         assert!(!chapters[0].paragraphs.iter().any(|p| p.contains("color")));
+    }
+
+    #[test]
+    fn parse_epub_ncx_resolves_against_ncx_directory_and_collects_full_text() {
+        let opf = OPF_WITH_NCX.replace(r#"href="toc.ncx""#, r#"href="nav/toc.ncx""#);
+        let ncx = NCX
+            .replace("第一章 起点", "第一章 <span>基础</span> &amp; 起点")
+            .replace("第二章 转折", "第二章 <span>转</span>折");
+        // NCX 位于 OEBPS/nav/，正文 href 须相对该目录解析；同时指向正文原路径。
+        let ncx = ncx.replace(r#"src="text/"#, r#"src="../text/"#);
+        let bytes = write_zip(&[
+            ("META-INF/container.xml", CONTAINER_XML),
+            ("OEBPS/content.opf", &opf),
+            ("OEBPS/nav/toc.ncx", &ncx),
+            ("OEBPS/text/a1.xhtml", &xhtml("文档一", &["正文一。"])),
+            ("OEBPS/text/a2.xhtml", &xhtml("文档二", &["正文二。"])),
+        ]);
+        let parsed = parse_epub_grouped(&bytes).unwrap();
+        assert_eq!(parsed.chapters[0].title, "第一章 基础 & 起点");
+        assert_eq!(parsed.chapters[1].title, "第二章 转折");
     }
 
     #[test]
@@ -2768,6 +2987,44 @@ mod tests {
     }
 
     #[test]
+    fn parse_epub_nav_resolves_against_nav_directory_and_collects_full_text() {
+        let opf = OPF_WITH_NAV.replace(r#"href="nav.xhtml""#, r#"href="xhtml/nav.xhtml""#);
+        let nav = NAV_NESTED
+            .replace("第1章 基础", "第1章 <span>基础</span> &amp; 方法")
+            .replace("1.1 感知机", "1.1 <span>感</span>知机")
+            .replace(r#"href="text/"#, r#"href="../text/"#);
+        let bytes = write_zip(&[
+            ("META-INF/container.xml", CONTAINER_XML),
+            ("OEBPS/content.opf", &opf),
+            ("OEBPS/xhtml/nav.xhtml", &nav),
+            ("OEBPS/text/ch1.xhtml", &xhtml("封面", &["第1章引言。"])),
+            ("OEBPS/text/s1.xhtml", &xhtml("感知机", &["感知机内容。"])),
+        ]);
+        let parsed = parse_epub_grouped(&bytes).unwrap();
+        assert_eq!(parsed.chapters[0].title, "第1章 基础 & 方法");
+        assert_eq!(parsed.chapters[1].title, "1.1 感知机");
+        assert_eq!(parsed.group_titles[1], "第1章 基础 & 方法");
+    }
+
+    #[test]
+    fn xhtml_preserves_pre_and_heading_markdown_and_ignores_stray_script_end() {
+        let html = r#"<html><body></script><h1>一级<span>标题</span></h1><h6>六级 &amp; 标题</h6>
+<pre>fn main() {
+    println!("a &amp; b");
+
+    // 空行与缩进都应保留
+}</pre><p>代码后的正文。</p></body></html>"#;
+        let (paragraphs, _) = xhtml_to_paragraphs(html, &mut |_, _| None);
+        assert_eq!(paragraphs[0], "# 一级 标题");
+        assert_eq!(paragraphs[1], "###### 六级 & 标题");
+        assert_eq!(
+            paragraphs[2],
+            "```\nfn main() {\n    println!(\"a & b\");\n\n    // 空行与缩进都应保留\n}\n```"
+        );
+        assert_eq!(paragraphs[3], "代码后的正文。");
+    }
+
+    #[test]
     fn unit_group_titles_align_with_chunking() {
         // 一章被切成两个单元时，两单元共享同一大节标题
         let long_para = "字".repeat(1600);
@@ -2854,6 +3111,41 @@ mod tests {
     }
 
     #[test]
+    fn import_named_unit_file_keeps_unit_text_and_uses_source_copy() {
+        let dir = temp_dir("source-name");
+        let db = Db::open_in_memory().unwrap();
+        let source = dir.join("unit_0.txt");
+        let original = "这是原始源文件，首个单元正文必须独立于源文件副本保存。";
+        std::fs::write(&source, original).unwrap();
+        let summary = import_book(&db, &dir, source.to_string_lossy().as_ref()).unwrap();
+        let book_dir = dir.join("books").join(summary.id.to_string());
+        let unit = std::fs::read_to_string(book_dir.join("unit_0.txt")).unwrap();
+        assert_eq!(unit, original);
+        // 源文件与单元正文内容相同不代表可以共用路径，source.txt 必须单独存在。
+        assert_eq!(
+            std::fs::read_to_string(book_dir.join("source.txt")).unwrap(),
+            original
+        );
+        assert_eq!(
+            db.list_units(summary.id).unwrap()[0].title,
+            "正文",
+            "单元标题与防覆写互不影响"
+        );
+
+        // 真实含 %20 的本地文件名同样走无解码路径并成功导入。
+        let literal = dir.join("literal%20name.md");
+        std::fs::write(&literal, "带百分号文件名的正文。").unwrap();
+        let summary = import_book(&db, &dir, literal.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(summary.title, "literal%20name");
+        assert!(dir
+            .join("books")
+            .join(summary.id.to_string())
+            .join("source.md")
+            .exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn chapter_group_title_strips_numeric_suffix() {
         assert_eq!(chapter_group_title("长章（1）"), "长章");
         assert_eq!(chapter_group_title("长章（12）"), "长章");
@@ -2931,5 +3223,22 @@ mod tests {
         let (front, back) = capped.split_once("（中间内容略）").unwrap();
         assert!(front.trim_end_matches(['…', '\n']).ends_with("头"));
         assert!(back.trim_start_matches(['…', '\n']).starts_with("尾"));
+    }
+
+    #[test]
+    fn pdf_panic_guard_lives_for_extraction_scope() {
+        use std::sync::{Arc, Mutex};
+        let original_hook = std::panic::take_hook();
+        let calls = Arc::new(Mutex::new(0));
+        let sink = calls.clone();
+        std::panic::set_hook(Box::new(move |_| *sink.lock().unwrap() += 1));
+        let guard = silence_pdf_panics();
+        assert!(guard.restore.is_some(), "恢复器必须与锁一起返回");
+        let _ = std::panic::catch_unwind(|| panic!("模拟PDF内部断言"));
+        assert_eq!(*calls.lock().unwrap(), 0, "解析期间panic仍然静音");
+        drop(guard);
+        let _ = std::panic::catch_unwind(|| panic!("离开解析后应恢复原hook"));
+        assert_eq!(*calls.lock().unwrap(), 1, "原hook只应在guard释放后恢复");
+        std::panic::set_hook(original_hook);
     }
 }

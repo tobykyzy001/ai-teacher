@@ -5,17 +5,28 @@ import App from "./App.vue";
 import { router } from "./router";
 import { installHomeEndKeys } from "./utils";
 import { installAutoSync } from "./auto-sync";
+import { installNavGuard } from "./nav-guard";
 import "./style.css";
 
 installHomeEndKeys();
+// 鼠标/数位板"前进/后退"侧键与 BrowserBack/Forward 键：全局吞掉，防止 WebView 默认导航打空白屏；
+// 回退键（侧键 3 / BrowserBack）触发应用内安全回退（有上一页则回退，栈底兜底到 /library）
+installNavGuard();
 // 自动同步：注册写命令钩子（debounce 10s）+ 退出前 flush；开关在后端判断
 installAutoSync();
 
 // 无标题栏窗口（macOS Overlay 标题栏）的窗口 chrome：把整个窗口的"背景区"都当作标题栏——
 // 单键按下即拖动窗口，顶部标题栏带内双击 = 原生标题栏双击（macOS 缩放 zoom / Win+Linux 最大化）。
 // 保护：按钮/菜单/输入等交互元素与正文文本区豁免（不影响点按与文字选中）。
-const DRAG_SAFE_SELECTOR =
-  "button, a, input, textarea, select, [role=button], .n-button, .n-menu-item, .n-menu-item-content, .n-input, .n-textarea, .n-select, .tab-item, .rail-item";
+const DRAG_SAFE_SELECTOR = [
+  "button", "a", "input", "textarea", "select", "label", "[contenteditable]",
+  "[role=button]", "[role=switch]", "[role=radio]", "[role=checkbox]",
+  "[role=option]", "[role=menuitem]", "[role=slider]", "[role=tab]", "[role=link]",
+  ".n-button", ".n-menu-item", ".n-menu-item-content", ".n-input", ".n-textarea",
+  ".n-select", ".n-switch", ".n-radio", ".n-checkbox", ".n-slider", ".n-tag",
+  ".n-modal", ".n-drawer", ".n-popover", ".n-dropdown-menu", ".n-popconfirm",
+  ".tab-item", ".rail-item",
+].join(", ");
 const TEXT_ZONE_SELECTOR =
   "p, pre, blockquote, td, th, h1, h2, h3, h4, h5, h6, .md, .md *, .row-title, .n-list-item";
 
@@ -79,7 +90,7 @@ function onMouseDown(e: MouseEvent): void {
   lastDownY = e.clientY;
 
   e.preventDefault(); // 拖动时勿选中文字
-  void getCurrentWindow().startDragging();
+  void getCurrentWindow().startDragging().catch(() => {});
 }
 
 document.addEventListener("mousedown", onMouseDown);

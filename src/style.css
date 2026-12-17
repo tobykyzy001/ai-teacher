@@ -152,6 +152,13 @@
   color-scheme: light;
 }
 
+/* document.createElement 产生的搜索高亮没有 Vue scoped 属性，必须全局生效。 */
+mark.native-search {
+  background: color-mix(in srgb, var(--sys-orange) 32%, transparent);
+  color: inherit;
+  padding: 0;
+}
+
 /* ============================================================
    全局主题层（v4）
    所有颜色都来自下面这组 CSS 变量。切换主题只改 <html data-theme="…">，
@@ -303,7 +310,6 @@
 
 /* —— system：跟随系统明暗。放在主题块之后，同特异性下后者胜 —— */
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme]),
   :root[data-theme="system"] {
     --label: #ffffff;
     --label-2: rgba(235, 235, 245, 0.6);
@@ -394,7 +400,24 @@
   --color-accent: var(--accent);
   --color-accent-info: var(--accent);
   --color-focus-ring: rgba(29, 29, 31, 0.24);
+  --scrollbar-thumb: rgba(0, 0, 0, 0.16);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.28);
   --radius-control-legacy: 7px;
+}
+
+[data-theme="night"],
+[data-theme="slate"] {
+  --color-focus-ring: rgba(255, 255, 255, 0.48);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.24);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.4);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] {
+    --color-focus-ring: rgba(255, 255, 255, 0.48);
+    --scrollbar-thumb: rgba(255, 255, 255, 0.24);
+    --scrollbar-thumb-hover: rgba(255, 255, 255, 0.4);
+  }
 }
 
 html,
@@ -576,13 +599,13 @@ h6 {
     height: 10px;
   }
   ::-webkit-scrollbar-thumb {
-    background: rgba(0, 0, 0, 0.16);
+    background: var(--scrollbar-thumb);
     border-radius: 5px;
     border: 2.5px solid transparent;
     background-clip: padding-box;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: rgba(0, 0, 0, 0.28);
+    background: var(--scrollbar-thumb-hover);
     border: 2.5px solid transparent;
     background-clip: padding-box;
   }

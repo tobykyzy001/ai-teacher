@@ -4,6 +4,8 @@ use chrono::{Duration, NaiveDate};
 pub const BASELINE: [i64; 6] = [1, 2, 4, 7, 15, 30];
 pub const MIN_EASE: f64 = 1.3;
 pub const INITIAL_EASE: f64 = 2.5;
+/// 复习间隔上限约 100 年，避免异常历史数据导致日期计算溢出。
+pub const MAX_INTERVAL_DAYS: i64 = 36_500;
 
 /// 通过复习时 ease 的增量（对应 SM-2 主公式按质量 4 评分的目标增益）。
 const PASS_EASE_DELTA: f64 = 0.02;
@@ -14,13 +16,13 @@ const FAIL_EASE_DELTA: f64 = -0.32;
 pub fn next_schedule(reps: i64, ease: f64, prev_interval: i64, passed: bool) -> (i64, f64, i64) {
     if passed {
         let new_ease = (ease + PASS_EASE_DELTA).max(MIN_EASE);
-        let new_reps = reps + 1;
+        let new_reps = reps.max(0).saturating_add(1);
         let interval = if new_reps <= BASELINE.len() as i64 {
             BASELINE[(new_reps - 1) as usize]
         } else {
-            (prev_interval as f64 * new_ease).round() as i64
+            (prev_interval.max(0) as f64 * new_ease).round() as i64
         };
-        (new_reps, new_ease, interval.max(1))
+        (new_reps, new_ease, interval.clamp(1, MAX_INTERVAL_DAYS))
     } else {
         (0, (ease + FAIL_EASE_DELTA).max(MIN_EASE), 1)
     }
@@ -69,6 +71,23 @@ mod tests {
         let (_, ease8, interval8) = next_schedule(reps7, ease7, interval7, true);
         assert_eq!(interval8, (interval7 as f64 * ease8).round() as i64);
         assert!(interval8 > interval7);
+    }
+
+    #[test]
+    fn negative_reps_restart_from_first_baseline() {
+        let (reps, _, interval) = next_schedule(-42, INITIAL_EASE, i64::MAX, true);
+        assert_eq!(reps, 1);
+        assert_eq!(interval, BASELINE[0]);
+    }
+
+    #[test]
+    fn extreme_reps_and_interval_stay_within_date_bounds() {
+        let (reps, _, interval) = next_schedule(i64::MAX, f64::MAX, i64::MAX, true);
+        assert_eq!(reps, i64::MAX);
+        assert_eq!(interval, MAX_INTERVAL_DAYS);
+        let today = NaiveDate::from_ymd_opt(2026, 10, 6).unwrap();
+        let due = NaiveDate::parse_from_str(&due_date(today, interval), "%Y-%m-%d").unwrap();
+        assert_eq!(due, today + Duration::days(MAX_INTERVAL_DAYS));
     }
 
     #[test]

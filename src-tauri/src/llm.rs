@@ -7,7 +7,31 @@ use std::time::Duration;
 use crate::models::{LlmSettings, QType};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RETRIES: u32 = 3;
+
+/// 非流式与流式各自复用进程级连接池。流式只限制连接和相邻数据块的等待时间，
+/// 不把长讲解的整条流限制在一个总时长内。
+fn http_client(stream: bool) -> Result<&'static reqwest::Client, String> {
+    static REGULAR: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    static STREAMING: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let cached = if stream { &STREAMING } else { &REGULAR };
+    cached
+        .get_or_init(|| {
+            let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
+            builder = if stream {
+                builder.read_timeout(STREAM_READ_TIMEOUT)
+            } else {
+                builder.timeout(REQUEST_TIMEOUT)
+            };
+            builder
+                .build()
+                .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatMessage {
@@ -29,6 +53,20 @@ impl ChatMessage {
             content: content.to_string(),
         }
     }
+
+    fn assistant(content: &str) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.to_string(),
+        }
+    }
+}
+
+/// 一轮已经完成的划词问答；commands 可直接 serde 反序列化前端传入的历史。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatTurn {
+    pub question: String,
+    pub answer: String,
 }
 
 /// 业务用途与模型偏好的对应关系；连接地址和凭据仍统一使用主设置。
@@ -44,7 +82,7 @@ pub enum LlmUse {
 }
 
 /// 用途专用模型未设置、为 None 或仅为空白时回退主模型。
-pub fn resolved_model<'a>(settings: &'a LlmSettings, usage: LlmUse) -> &'a str {
+pub fn resolved_model(settings: &LlmSettings, usage: LlmUse) -> &str {
     let preferred = match usage {
         LlmUse::Explain | LlmUse::KnowledgePoints | LlmUse::Ask | LlmUse::Summarize => {
             settings.reading_model.as_deref()
@@ -156,8 +194,28 @@ pub fn take_thinking_notice() -> Option<String> {
         .and_then(|mut s| s.take())
 }
 
+fn thinking_rejected_cache() -> &'static Mutex<HashSet<String>> {
+    static CACHE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn thinking_rejected_key(base_url: &str, model: &str, disable_thinking: bool) -> String {
+    format!("{base_url}|{model}|{disable_thinking}")
+}
+
+fn was_thinking_rejected(key: &str) -> bool {
+    thinking_rejected_cache()
+        .lock()
+        .map(|cache| cache.contains(key))
+        .unwrap_or(false)
+}
+
 fn remember_thinking_rejected(base_url: &str, model: &str, disable_thinking: bool) {
-    let key = format!("{base_url}|{model}|{disable_thinking}");
+    let key = thinking_rejected_key(base_url, model, disable_thinking);
+    // 只在去掉参数的请求确实成功后缓存，避免把一次暂时性 4xx 永久记住。
+    if let Ok(mut cache) = thinking_rejected_cache().lock() {
+        cache.insert(key.clone());
+    }
     let message = format!(
         "当前模型不支持{}思考，已按模型默认继续",
         if disable_thinking { "关闭" } else { "开启" }
@@ -244,10 +302,7 @@ pub async fn chat(
         return Err("请先在设置中配置 API Key".to_string());
     }
     let url = normalize_base_url(base_url);
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))?;
+    let client = http_client(false)?;
     let base_body = serde_json::json!({
         "model": model,
         "messages": messages,
@@ -257,7 +312,8 @@ pub async fn chat(
     if let Some(obj) = with_params.as_object_mut() {
         obj.extend(thinking_params(disable_thinking));
     }
-    let mut use_params = true;
+    let rejected_key = thinking_rejected_key(base_url, model, disable_thinking);
+    let mut use_params = !was_thinking_rejected(&rejected_key);
     let mut dropped_params = false;
 
     let mut retries = 0u32;
@@ -327,6 +383,7 @@ fn normalize_base_url(base_url: &str) -> String {
 
 /// OpenAI 兼容的流式 chat/completions 调用：增量内容经 on_delta 推送，返回完整文本。
 /// 仅在拿到初始响应前重试 429/5xx；流中途出错直接报错。
+#[cfg(test)]
 pub async fn chat_stream(
     settings: &LlmSettings,
     messages: Vec<ChatMessage>,
@@ -347,10 +404,7 @@ async fn chat_stream_for(
         return Err("请先在设置中配置 API Key".to_string());
     }
     let url = normalize_base_url(&settings.base_url);
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))?;
+    let client = http_client(true)?;
     let base_body = serde_json::json!({
         "model": model,
         "messages": messages,
@@ -360,7 +414,8 @@ async fn chat_stream_for(
     if let Some(obj) = with_params.as_object_mut() {
         obj.extend(thinking_params(settings.disable_thinking));
     }
-    let mut use_params = true;
+    let rejected_key = thinking_rejected_key(&settings.base_url, model, settings.disable_thinking);
+    let mut use_params = !was_thinking_rejected(&rejected_key);
     let mut dropped_params = false;
 
     let mut retries = 0u32;
@@ -422,25 +477,26 @@ async fn chat_stream_for(
                     let rest = pending.split_off(pos + 1);
                     let mut line_bytes = std::mem::replace(&mut pending, rest);
                     line_bytes.pop(); // 去掉行尾 \n
-                    let line = String::from_utf8_lossy(&line_bytes);
-                    let line = line.trim();
-                    if let Some(data) = line.strip_prefix("data:") {
-                        match parse_sse_data(data) {
-                            Some(SseEvent::Done) => done = true,
-                            Some(SseEvent::Delta(piece)) => {
-                                for out in filter.push(&piece) {
-                                    on_delta(&out);
-                                    full.push_str(&out);
-                                }
-                            }
-                            None => {}
+                    process_sse_line(&line_bytes, &mut done, &mut |piece: String| {
+                        for out in filter.push(&piece) {
+                            on_delta(&out);
+                            full.push_str(&out);
                         }
-                    }
+                    });
                 }
             }
             Some(Err(e)) => return Err(format!("流式读取中断：{e}")),
             None => break,
         }
+    }
+    // 合法 SSE 的最后一行也允许不带换行符，不能把它留在 pending 中丢掉。
+    if !done && !pending.is_empty() {
+        process_sse_line(&pending, &mut done, &mut |piece: String| {
+            for out in filter.push(&piece) {
+                on_delta(&out);
+                full.push_str(&out);
+            }
+        });
     }
     for out in filter.finish() {
         on_delta(&out);
@@ -453,6 +509,17 @@ async fn chat_stream_for(
         return Err("AI 返回内容为空".to_string());
     }
     Ok(full)
+}
+
+fn process_sse_line(bytes: &[u8], done: &mut bool, mut on_delta: impl FnMut(String)) {
+    let line = String::from_utf8_lossy(bytes);
+    if let Some(data) = line.trim().strip_prefix("data:") {
+        match parse_sse_data(data) {
+            Some(SseEvent::Done) => *done = true,
+            Some(SseEvent::Delta(piece)) => on_delta(piece),
+            None => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -590,11 +657,20 @@ const READING_DEPTH_PROMPTS: [(&str, &str); 3] = [
     ),
 ];
 
-fn reading_preference_prompt<'a>(prompts: &'a [(&str, &str)], preference: &str) -> &'a str {
+fn reading_preference_prompt<'a>(
+    prompts: &'a [(&str, &str)],
+    preference: &str,
+    default_key: &str,
+) -> &'a str {
     prompts
         .iter()
         .find_map(|(key, prompt)| (*key == preference.trim()).then_some(*prompt))
-        .unwrap_or(prompts[0].1)
+        .unwrap_or_else(|| {
+            prompts
+                .iter()
+                .find_map(|(key, prompt)| (*key == default_key).then_some(*prompt))
+                .unwrap_or_default()
+        })
 }
 
 fn append_reading_preferences(prompt: &mut String, settings: &LlmSettings) {
@@ -602,11 +678,13 @@ fn append_reading_preferences(prompt: &mut String, settings: &LlmSettings) {
     prompt.push_str(reading_preference_prompt(
         &READING_STYLE_PROMPTS,
         &settings.reading_style,
+        "default",
     ));
     prompt.push_str("\n\n【本次讲解深度】\n");
     prompt.push_str(reading_preference_prompt(
         &READING_DEPTH_PROMPTS,
         &settings.reading_depth,
+        "standard",
     ));
     prompt.push_str("\n这些领读偏好只影响本次表达，不改变知识事实或忽略指定的小节结构。");
 }
@@ -671,11 +749,14 @@ fn ask_messages(
     ]
 }
 
+const MAX_SELECTION_HISTORY_TURNS: usize = 6;
+
 fn ask_selection_messages(
     settings: &LlmSettings,
     unit_text: &str,
     prev_context: Option<&str>,
     quote: &str,
+    history: &[ChatTurn],
     question: &str,
 ) -> Vec<ChatMessage> {
     let mut prompt = format!(
@@ -683,10 +764,22 @@ fn ask_selection_messages(
         prev = prev_context_section(prev_context)
     );
     append_reading_preferences(&mut prompt, settings);
-    vec![
-        ChatMessage::system("你是一位耐心的中文学习助教，回答要准确、简洁。"),
-        ChatMessage::user(&prompt),
-    ]
+    let mut messages = vec![ChatMessage::system(
+        "你是一位耐心的中文学习助教，回答要准确、简洁。",
+    )];
+    let mut recent = history
+        .iter()
+        .rev()
+        .filter(|turn| !turn.question.trim().is_empty() && !turn.answer.trim().is_empty())
+        .take(MAX_SELECTION_HISTORY_TURNS)
+        .collect::<Vec<_>>();
+    recent.reverse();
+    for turn in recent {
+        messages.push(ChatMessage::user(turn.question.trim()));
+        messages.push(ChatMessage::assistant(turn.answer.trim()));
+    }
+    messages.push(ChatMessage::user(&prompt));
+    messages
 }
 
 pub async fn explain_stream(
@@ -867,7 +960,25 @@ pub async fn make_quiz(
     Ok(quiz)
 }
 
-/// 校验题目形状：mcq 必须恰好 4 个非空选项、short 选项为空、题干与答案非空。
+/// 只把单独选项字母或常见的「A. / A）/ A：…」形式解析为单选答案。
+/// 不能以 `chars().next()` 取首字母，否则 "Anything" 也会被当成 A。
+fn parse_mcq_answer(answer: &str) -> Option<String> {
+    let trimmed = answer.trim();
+    let letter = trimmed.chars().next()?.to_ascii_uppercase();
+    if !('A'..='D').contains(&letter) {
+        return None;
+    }
+    let mut rest = trimmed[trimmed.chars().next()?.len_utf8()..]
+        .trim_start()
+        .chars();
+    match rest.next() {
+        None => Some(letter.to_string()),
+        Some('.' | '．' | '、' | ')' | '）' | ':' | '：') => Some(letter.to_string()),
+        _ => None,
+    }
+}
+
+/// 校验题目形状：mcq 必须恰好 4 个非空选项且答案属于 A–D、short 选项为空、题干与答案非空。
 /// 不满足返回 None（调用方可重试一次）。
 pub fn normalize_quiz(raw: &[RawQuizQuestion]) -> Option<Vec<QuizDraft>> {
     if raw.is_empty() {
@@ -875,7 +986,7 @@ pub fn normalize_quiz(raw: &[RawQuizQuestion]) -> Option<Vec<QuizDraft>> {
     }
     let mut out = Vec::with_capacity(raw.len());
     for q in raw {
-        let qtype = QType::parse(&q.qtype).or_else(|| {
+        let qtype = QType::parse(&q.qtype).or({
             if q.options.len() == 4 {
                 Some(QType::Mcq)
             } else if q.options.is_empty() {
@@ -895,6 +1006,7 @@ pub fn normalize_quiz(raw: &[RawQuizQuestion]) -> Option<Vec<QuizDraft>> {
                 if opts.len() != 4 || opts.iter().any(|o| o.is_empty()) {
                     return None;
                 }
+                answer = parse_mcq_answer(&answer)?;
                 opts
             }
             QType::Short => {
@@ -1008,7 +1120,7 @@ pub async fn grade_short(
 ) -> Result<(bool, String), String> {
     let raw = if is_mock_enabled() {
         serde_json::json!({
-            "correct": given.trim().len() >= 10,
+            "correct": given.trim().chars().count() >= 10,
             "comment": "mock 点评：说说你依据的关键条件和推理。",
         })
         .to_string()
@@ -1062,6 +1174,28 @@ pub async fn ask_selection_stream(
     question: &str,
     on_delta: &mut (dyn FnMut(&str) + Send),
 ) -> Result<String, String> {
+    ask_selection_stream_with_history(
+        settings,
+        unit_text,
+        prev_context,
+        quote,
+        None,
+        question,
+        on_delta,
+    )
+    .await
+}
+
+/// 带最近若干轮已完成问答的划词追问；`None` 与空切片保持旧调用行为。
+pub async fn ask_selection_stream_with_history(
+    settings: &LlmSettings,
+    unit_text: &str,
+    prev_context: Option<&str>,
+    quote: &str,
+    history: Option<&[ChatTurn]>,
+    question: &str,
+    on_delta: &mut (dyn FnMut(&str) + Send),
+) -> Result<String, String> {
     if is_mock_enabled() {
         return Ok(stream_mock_n_chunks(
             &format!("mock 选段回答：{question}"),
@@ -1072,7 +1206,14 @@ pub async fn ask_selection_stream(
     chat_stream_for(
         settings,
         LlmUse::Ask,
-        ask_selection_messages(settings, unit_text, prev_context, quote, question),
+        ask_selection_messages(
+            settings,
+            unit_text,
+            prev_context,
+            quote,
+            history.unwrap_or_default(),
+            question,
+        ),
         on_delta,
     )
     .await
@@ -1184,6 +1325,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn all_reading_message_builders(
     ) -> Vec<(&'static str, Box<dyn Fn(&LlmSettings) -> Vec<ChatMessage>>)> {
         vec![
@@ -1201,7 +1343,7 @@ mod tests {
             ),
             (
                 "ask_selection",
-                Box::new(|s| ask_selection_messages(s, "阅读内容", None, "选中句", "问题")),
+                Box::new(|s| ask_selection_messages(s, "阅读内容", None, "选中句", &[], "问题")),
             ),
         ]
     }
@@ -1307,13 +1449,19 @@ mod tests {
         }
         // 缺省值与未知/空白值均稳定回退，不残留前一次请求内容。
         assert_eq!(
-            reading_preference_prompt(&READING_STYLE_PROMPTS, ""),
+            reading_preference_prompt(&READING_STYLE_PROMPTS, "", "default"),
             READING_STYLE_PROMPTS[0].1
         );
         assert_eq!(
-            reading_preference_prompt(&READING_DEPTH_PROMPTS, "unknown"),
-            READING_DEPTH_PROMPTS[0].1
+            reading_preference_prompt(&READING_DEPTH_PROMPTS, "unknown", "standard"),
+            READING_DEPTH_PROMPTS[1].1
         );
+        for depth in ["unknown", "", "  "] {
+            let settings = reading_settings("default", depth);
+            let prompt = &explain_messages(&settings, "内容", None)[1].content;
+            assert!(prompt.contains("详略适中"), "深度 {depth:?}：{prompt}");
+            assert!(!prompt.contains("简明扼要"));
+        }
     }
 
     #[test]
@@ -1379,6 +1527,41 @@ mod tests {
         ] {
             assert_eq!(resolved_model(&settings, usage), "主模型");
         }
+    }
+
+    #[test]
+    fn selection_history_is_ordered_trimmed_and_limited() {
+        let settings = mock_settings();
+        let history = (0..8)
+            .map(|i| ChatTurn {
+                question: format!("问题 {i}"),
+                answer: format!("回答 {i}"),
+            })
+            .collect::<Vec<_>>();
+        let messages =
+            ask_selection_messages(&settings, "正文", None, "选文", &history, "当前追问");
+        assert_eq!(messages.len(), 1 + MAX_SELECTION_HISTORY_TURNS * 2 + 1);
+        assert_eq!(messages[0].role, "system");
+        for (index, pair) in messages[1..messages.len() - 1].chunks(2).enumerate() {
+            let turn = index + 2;
+            assert_eq!(pair[0].role, "user");
+            assert_eq!(pair[0].content, format!("问题 {turn}"));
+            assert_eq!(pair[1].role, "assistant");
+            assert_eq!(pair[1].content, format!("回答 {turn}"));
+        }
+        assert!(messages.last().unwrap().content.contains("当前追问"));
+        assert!(!messages.iter().any(|m| m.content == "问题 0"));
+
+        let no_history = ask_selection_messages(&settings, "正文", None, "选文", &[], "问");
+        assert_eq!(no_history.len(), 2);
+        assert_eq!(
+            serde_json::from_str::<ChatTurn>(r#"{"question":"为什么？","answer":"因为如此。"}"#)
+                .unwrap(),
+            ChatTurn {
+                question: "为什么？".to_string(),
+                answer: "因为如此。".to_string(),
+            }
+        );
     }
 
     #[test]
@@ -1557,6 +1740,14 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(ok);
+        let (ok, _) = grade_short(&s, "原文", "题干", "参考答案", "九个字的学生回答")
+            .await
+            .unwrap();
+        assert!(!ok, "mock 应按字符数而非 UTF-8 字节数判定短答案");
+        let (ok, _) = grade_short(&s, "原文", "题干", "参考答案", "这里恰好是十个字符数")
+            .await
+            .unwrap();
         assert!(ok);
     }
 
@@ -1739,6 +1930,66 @@ mod tests {
         .unwrap();
         assert_eq!(text, "你好");
         handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn thinking_parameter_rejection_is_cached_after_successful_fallback() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let request_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_count = request_count.clone();
+        let handle = std::thread::spawn(move || {
+            for index in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let body = read_http_request(&mut socket);
+                server_count.fetch_add(1, Ordering::SeqCst);
+                if index == 0 {
+                    assert!(body.contains("\"reasoning_effort\":\"none\""));
+                    write_http(
+                        &mut socket,
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":{"message":"Unsupported parameter"}}"#,
+                    );
+                } else {
+                    assert!(
+                        !body.contains("reasoning_effort"),
+                        "降级重试与第二次调用都应省略思考参数：{body}"
+                    );
+                    write_http(
+                        &mut socket,
+                        "200 OK",
+                        "application/json",
+                        r#"{"choices":[{"message":{"content":"成功"}}]}"#,
+                    );
+                }
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let model = format!("cached-rejection-{}", std::process::id());
+        for _ in 0..2 {
+            assert_eq!(
+                chat(
+                    &base_url,
+                    "sk-test",
+                    &model,
+                    vec![ChatMessage::user("hi")],
+                    true
+                )
+                .await
+                .unwrap(),
+                "成功"
+            );
+        }
+        handle.join().unwrap();
+        assert_eq!(request_count.load(Ordering::SeqCst), 3);
+        assert!(was_thinking_rejected(&thinking_rejected_key(
+            &base_url, &model, true
+        )));
     }
 
     #[tokio::test]
@@ -1940,10 +2191,10 @@ mod tests {
                 events.len()
             );
             let mid = response.len() / 2;
-            socket.write_all(response[..mid].as_bytes()).unwrap();
+            socket.write_all(&response.as_bytes()[..mid]).unwrap();
             socket.flush().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(30));
-            socket.write_all(response[mid..].as_bytes()).unwrap();
+            socket.write_all(&response.as_bytes()[mid..]).unwrap();
             socket.flush().unwrap();
         });
 
@@ -1968,6 +2219,40 @@ mod tests {
             deltas.iter().all(|d| !d.is_empty()),
             "空 delta 与注释行不应推送"
         );
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_stream_processes_final_sse_line_without_newline() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let body = read_http_request(&mut socket);
+            assert!(body.contains("\"stream\":true"));
+            let events = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"尾行\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"内容\"}}]}"
+            );
+            write_http(&mut socket, "200 OK", "text/event-stream", events);
+        });
+        let settings = LlmSettings {
+            base_url: format!("http://{addr}"),
+            api_key: "sk-test".to_string(),
+            model: format!("sse-tail-{}", std::process::id()),
+            disable_thinking: false,
+            ..LlmSettings::default()
+        };
+        let mut deltas = Vec::new();
+        let full = chat_stream(&settings, vec![ChatMessage::user("hi")], &mut |d: &str| {
+            deltas.push(d.to_string());
+        })
+        .await
+        .unwrap();
+        assert_eq!(full, "尾行内容");
+        assert_eq!(deltas.concat(), full);
         handle.join().unwrap();
     }
 
@@ -2017,6 +2302,33 @@ mod tests {
         assert_eq!(full, "一二三四五");
         assert_eq!(three.len(), 3);
         assert_eq!(three.concat(), full);
+    }
+
+    #[test]
+    fn normalize_quiz_requires_a_single_valid_mcq_option() {
+        for answer in ["E", "Anything", "A B", "1", "AA", ""] {
+            let raw = RawQuizQuestion {
+                qtype: "mcq".to_string(),
+                stem: "题干".to_string(),
+                options: ["A. 甲", "B. 乙", "C. 丙", "D. 丁"]
+                    .map(str::to_string)
+                    .to_vec(),
+                answer: answer.to_string(),
+                explanation: "解析".to_string(),
+                knowledge_point: "要点".to_string(),
+            };
+            assert!(normalize_quiz(&[raw]).is_none(), "应拒绝：{answer}");
+        }
+        for (accepted, expected) in [
+            ("A", "A"),
+            ("d", "D"),
+            ("B. 选项", "B"),
+            ("C．选项", "C"),
+            ("D、选项", "D"),
+            ("a）选项", "A"),
+        ] {
+            assert_eq!(parse_mcq_answer(accepted).as_deref(), Some(expected));
+        }
     }
 
     #[test]

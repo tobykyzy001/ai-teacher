@@ -95,6 +95,7 @@ import {
 import { api, type BookSummary } from "../api";
 import { errText, percent } from "../utils";
 import { useLibraryStore } from "../stores/library";
+import { clearLastReading } from "../last-reading";
 
 const message = useMessage();
 const router = useRouter();
@@ -191,6 +192,7 @@ async function doRemove(): Promise<void> {
   removing.value = true;
   try {
     await store.remove(book.id);
+    clearLastReading(book.id);
     message.success(`已删除《${book.title}》`);
     confirmShow.value = false;
     pending.value = null;

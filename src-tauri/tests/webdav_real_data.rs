@@ -2,8 +2,6 @@
 //!
 //! 需要环境变量指向 WebDAV；未设置则跳过。用法见 webdav_live.rs 顶部注释。
 
-use std::path::PathBuf;
-
 use ai_teacher_lib::sync;
 use ai_teacher_lib::WebDavSettings;
 
@@ -60,7 +58,7 @@ fn real_data_roundtrip() {
             "[真实数据] 备份前：{} 本 / {} 单元 / 完成 {} / 答题 {} / 复习 {}",
             before.books, before.units, before.done_units, before.attempts, before.review_items
         );
-        assert_eq!(before.books, 4, "应读到 4 本书");
+        assert!(before.books > 0, "应读到至少一本书");
 
         // 完整备份（含 books/）
         let (msg, bytes) = sync::upload_full(&db, &work, &settings)

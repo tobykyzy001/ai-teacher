@@ -71,15 +71,8 @@ fn split_long_paragraph(text: &str, target: usize) -> Vec<String> {
 }
 
 fn read_at(c: &Connection, stored: &str) -> Result<(PathBuf, String), DbError> {
-    let mut path = PathBuf::from(stored);
-    if !path.exists() {
-        if let (Some(index), Some(root)) = (
-            stored.find("books/"),
-            c.path().and_then(|p| Path::new(p).parent()),
-        ) {
-            path = root.join(&stored[index..]);
-        }
-    }
+    let root = c.path().and_then(|p| Path::new(p).parent());
+    let path = super::resolve_book_path(root, stored);
     let content = std::fs::read_to_string(&path)?;
     Ok((path, content))
 }
@@ -205,6 +198,7 @@ impl Db {
         chapter_title: &str,
         target: usize,
         created_at: &str,
+        chapter_snapshot: Option<&HashMap<i64, String>>,
     ) -> Result<Vec<Unit>, DbError> {
         if !(300..=5000).contains(&target) {
             return Err(DbError::InvalidData("目标字数须为 300–5000 字".into()));
@@ -215,6 +209,11 @@ impl Db {
         let tx = conn.transaction()?;
         let result = (|| -> Result<i64, DbError> {
             let c = &tx;
+            if let Some(titles) = chapter_snapshot {
+                for (id, title) in titles {
+                    c.execute("INSERT INTO unit_chapter_overrides(unit_id,chapter_title) VALUES(?1,?2) ON CONFLICT(unit_id) DO NOTHING", params![id,title])?;
+                }
+            }
             let original = c.query_row("SELECT id,book_id,idx,title,content_path,status,mastery FROM units WHERE id = ?1", params![unit_id], map_unit_row).optional()?.ok_or_else(||DbError::InvalidData("未找到小节".into()))?;
             if locked(c, unit_id)? {
                 return Err(DbError::InvalidData("已有学习记录的小节不能拆分".into()));
@@ -352,14 +351,15 @@ impl Db {
                         "子小节已开始学习，不能撤销丢失其进度".into(),
                     ));
                 }
-                let (content_path, content) = c.query_row("SELECT u.content_path,r.content FROM units u LEFT JOIN unit_revisions r ON r.unit_id=u.id WHERE u.id=?1",params![id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?;
-                let content = match content {
-                    Some(raw) => raw,
-                    None => read_at(c, &content_path)?.1,
-                };
+                let content_path: String = c.query_row(
+                    "SELECT content_path FROM units WHERE id=?1",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                let content = read_at(c, &content_path)?.1;
                 snapshots.push((read_at(c, &content_path)?.0, content));
             }
-            let (book_id,title,chapter,old_content,idx,status,mastery,path)=c.query_row("SELECT u.book_id,r.unit_title,r.chapter_title,r.content,r.original_idx,r.original_status,r.original_mastery,r.original_path FROM units u JOIN unit_revisions r ON r.unit_id=u.id WHERE u.id=?1",params![unit_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<f64>>(6)?,r.get::<_,String>(7)?)))?;
+            let (book_id,title,chapter,old_content,_idx,status,mastery,path)=c.query_row("SELECT u.book_id,r.unit_title,r.chapter_title,r.content,r.original_idx,r.original_status,r.original_mastery,r.original_path FROM units u JOIN unit_revisions r ON r.unit_id=u.id WHERE u.id=?1",params![unit_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<f64>>(6)?,r.get::<_,String>(7)?)))?;
             // 子路径和首小节路径不同（如未来编辑过路径）时，原路径也必须在撤销前保留。
             let original_path = read_at(c, &path)?.0;
             if !snapshots.iter().any(|(p, _)| p == &original_path) {
@@ -399,24 +399,8 @@ impl Db {
             )?;
             debug_assert_eq!(retained_chapter, chapter);
             let rows = active(c, book_id)?;
-            // 原单元只回到自己原来的槽位一次：后面所有未学习小节都已因索引重排而 idx 变大，
-            // 若对每行都插一次会得到 [.., unit_id, row_a, unit_id, row_b]，reindex 时后一次
-            // 写入覆盖前一次，原单元就被挪到了本该在它后面的小节之后。
-            let mut order = Vec::with_capacity(rows.len());
-            let mut placed = false;
-            for row in rows {
-                if row.id == unit_id {
-                    continue;
-                }
-                if !placed && row.idx > idx {
-                    order.push(unit_id);
-                    placed = true;
-                }
-                order.push(row.id);
-            }
-            if !placed {
-                order.push(unit_id);
-            }
+            // 首个子小节一直占据正确槽位；删除其余子项，当前活动顺序即为原书顺序。
+            let order: Vec<i64> = rows.iter().map(|row| row.id).collect();
             reindex(c, book_id, &order)?;
             Ok(book_id)
         })();
@@ -489,7 +473,7 @@ mod tests {
             .insert_unit(book, 1, "第二章", f1.to_str().unwrap())
             .unwrap();
         let units = db
-            .resplit_unit(u0, "第一章", 300, "2026-11-09T10:00:00+08:00")
+            .resplit_unit(u0, "第一章", 300, "2026-11-09T10:00:00+08:00", None)
             .unwrap();
         assert!(units.len() > 2);
         assert_eq!(
@@ -541,7 +525,7 @@ mod tests {
             .collect();
         assert_eq!(order_before, ids);
 
-        db.resplit_unit(ids[1], "第一章", 300, "2026-11-09T10:00:00+08:00")
+        db.resplit_unit(ids[1], "第一章", 300, "2026-11-09T10:00:00+08:00", None)
             .unwrap();
         let split: Vec<i64> = db
             .list_unit_rows(book)
@@ -569,6 +553,45 @@ mod tests {
     }
 
     #[test]
+    fn undo_older_split_after_newer_split_keeps_children_contiguous() {
+        let dir = temp("two-splits");
+        let db = Db::open_in_memory().unwrap();
+        let book = db
+            .insert_book("书", "/tmp/two-splits.md", "md", "today")
+            .unwrap();
+
+        let mut ids = Vec::new();
+        let body = "小节。\n\n".to_string() + &"中文内容；".repeat(160);
+        for index in 0..2 {
+            let path = dir.join(format!("unit_{index}.txt"));
+            std::fs::write(&path, &body).unwrap();
+            ids.push(
+                db.insert_unit(
+                    book,
+                    index as i64,
+                    &format!("第{}节", if index == 0 { "一" } else { "二" }),
+                    path.to_str().unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        db.resplit_unit(ids[1], "第二节", 300, "today", None)
+            .unwrap();
+        db.resplit_unit(ids[0], "第一节", 300, "today", None)
+            .unwrap();
+        db.undo_resplit(ids[1]).unwrap();
+        let rows = db.list_units(book).unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|unit| unit.title.starts_with("第一节（"))
+                .count(),
+            rows.len() - 1
+        );
+        assert_eq!(rows.last().unwrap().title, "第二节");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn learned_sections_cannot_split_or_undo() {
         let dir = temp("protection");
         let db = Db::open_in_memory().unwrap();
@@ -581,9 +604,9 @@ mod tests {
             .insert_unit(book, 0, "第一章", file.to_str().unwrap())
             .unwrap();
         db.update_unit_progress(id, "reading", None).unwrap();
-        assert!(db.resplit_unit(id, "第一章", 300, "today").is_err());
+        assert!(db.resplit_unit(id, "第一章", 300, "today", None).is_err());
         db.update_unit_progress(id, "unread", None).unwrap();
-        db.resplit_unit(id, "第一章", 300, "today").unwrap();
+        db.resplit_unit(id, "第一章", 300, "today", None).unwrap();
         db.update_unit_progress(id, "reading", None).unwrap();
         assert!(db.undo_resplit(id).is_err());
         let _ = std::fs::remove_dir_all(dir);

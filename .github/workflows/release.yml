@@ -51,6 +51,12 @@ jobs:
       - name: Install frontend deps
         run: pnpm install --frozen-lockfile
 
+      - name: Test backend before packaging
+        working-directory: src-tauri
+        env:
+          AI_TEACHER_MOCK_LLM: "1"
+        run: cargo test
+
       # tauri build 会先跑 beforeBuildCommand（pnpm build = vue-tsc 严格检查 + vite build），
       # 再按 bundle.targets 出当前平台的安装包（NSIS / DMG / AppImage，各平台只构自己支持的格式），
       # 最后建草稿 Release 并挂附件。

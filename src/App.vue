@@ -4,6 +4,7 @@
     :theme-overrides="isDark ? appleThemeDark : appleThemeLight"
   >
     <n-message-provider>
+      <n-dialog-provider>
       <n-layout has-sider style="height: 100vh">
       <!-- 收起目标 = 64px 图标栏（而不是 0 宽）：导航常驻可点，文字瞬时消失、只留图标。
            之前"字自己折起来"的成因是两段 .3s 过渡叠加：sider 宽度在收窄，菜单文字列又同时
@@ -95,11 +96,13 @@
              key 用 route.path 而非 fullPath：同页换 query（如做题进度）不重播动画。
              必须 mode="out-in"：并发模式下新旧两页会同时存在于文档流、垂直堆叠，
              页面高度瞬间翻倍、滚动条跳一下；out-in 先退后进，总时长约 90+120ms。 -->
-        <transition name="page-fade" mode="out-in">
-          <router-view v-slot="{ Component }">
+        <router-view v-slot="{ Component }">
+          <!-- @before-enter：旧页已退场、新页刚要进入时才触发（out-in 下 watch 的 nextTick
+               早于旧页退场，此时新页还没挂载，不能只靠 watch）。 -->
+          <transition name="page-fade" mode="out-in" @before-enter="resetMainScroll">
             <component :is="Component" :key="route.path" />
-          </router-view>
-        </transition>
+          </transition>
+        </router-view>
       </n-layout-content>
       <!-- 收放钮：固定悬浮的液态玻璃圆钮，两个端点各有明确归属——
            展开态「«」骑在"菜单列 / 正文列"的接缝上（left 204，圆心正压缝 x=220）；
@@ -159,6 +162,7 @@
         </button>
       </nav>
       </n-layout>
+      </n-dialog-provider>
     </n-message-provider>
   </n-config-provider>
 </template>
@@ -176,7 +180,7 @@ import {
 } from "@vicons/ionicons5";
 import {
   darkTheme,
-  NButton,
+  NDialogProvider,
   NConfigProvider,
   NIcon,
   NLayout,
@@ -188,6 +192,8 @@ import {
 import { h, type Component } from "vue";
 import { appleThemeDark, appleThemeLight } from "./theme";
 import { useThemeStore } from "./stores/theme";
+import { lastReading } from "./last-reading";
+import { resetMainScroll as resetMainScrollImpl } from "./main-scroll";
 
 // 全局主题：颜色由 style.css 的 [data-theme] 块用 CSS 变量驱动（切主题只改
 // <html data-theme>，不重渲染、不换样式表）；这里只读 store 决定 naive-ui
@@ -249,28 +255,10 @@ function onSelect(key: string) {
 }
 
 // 记住最近阅读位置（进过任意阅读页即更新），随时一键回去；localStorage 持久，重开应用也在
-const LAST_READING_KEY = "ai-teacher:last-reading";
-
-function loadLastReading(): string | null {
-  try {
-    return localStorage.getItem(LAST_READING_KEY);
-  } catch {
-    return null;
-  }
-}
-
-const lastReading = ref<string | null>(loadLastReading());
-
 watch(
   () => route.path,
   (p) => {
-    if (!p.startsWith("/reading/")) return;
-    lastReading.value = p;
-    try {
-      localStorage.setItem(LAST_READING_KEY, p);
-    } catch {
-      /* 本地存储不可用时仅本次运行内记忆 */
-    }
+    if (p.startsWith("/reading/")) lastReading.value = p;
   },
 );
 
@@ -305,13 +293,20 @@ function setSiderHidden(v: boolean): void {
 }
 
 // 换页时把主内容区滚回顶部：滚动容器 .main 为所有页面共享，长页滚到底再进短页时
-// 旧滚动位置会把新页内容顶出视口（表现为"点去做题白屏"）
+// 旧滚动位置会把新页内容顶出视口（表现为"点去做题白屏"）。
+// resetMainScroll 会逐层重置 NLayoutContent 实例、根元素、内部 .n-layout-scroll-container
+// 与 window；transition 的 @before-enter 在旧页退场后、新页挂载前再兜一次。
 const mainRef = ref<InstanceType<typeof NLayoutContent> | null>(null);
+
+function resetMainScroll(): void {
+  resetMainScrollImpl(mainRef.value);
+}
+
 watch(
   () => route.fullPath,
   async () => {
     await nextTick();
-    (mainRef.value?.$el as HTMLElement | undefined)?.scrollTo({ top: 0 });
+    resetMainScroll();
   },
 );
 </script>

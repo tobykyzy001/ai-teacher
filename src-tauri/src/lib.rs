@@ -31,6 +31,10 @@ pub fn run() {
             app.manage(commands::AppState {
                 db: database,
                 app_data_dir: data_dir,
+                sync_lock: tokio::sync::Mutex::new(()),
+                structure_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             });
             Ok(())
         })

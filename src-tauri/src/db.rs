@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -20,11 +21,32 @@ pub enum DbError {
     InvalidData(String),
 }
 
+#[derive(Clone)]
 pub struct Db {
-    conn: Mutex<Connection>,
-    /// 自上次同步以来是否有过写操作（脏标记）。只在写方法里置位，读方法不碰，
-    /// 因此"打开书架"这类带副作用的读命令不会误判成"本地有更新"。
-    dirty: std::sync::atomic::AtomicBool,
+    conn: Arc<Mutex<Connection>>,
+    /// 跨阻塞任务克隆时仍共享同一 SQLite 连接与单调写入序号。
+    write_seq: Arc<AtomicU64>,
+    synced_seq: Arc<AtomicU64>,
+    books_write_seq: Arc<AtomicU64>,
+    books_synced_seq: Arc<AtomicU64>,
+}
+
+/// 跨平台恢复时使用当前数据根目录重建 books/ 路径，兼容 Windows 的反斜杠。
+pub fn resolve_book_path(data_dir: Option<&Path>, stored: &str) -> PathBuf {
+    let original = PathBuf::from(stored);
+    if original.exists() {
+        return original;
+    }
+    let normalized = stored.replace('\\', "/");
+    if let Some((_, relative)) = normalized.split_once("books/") {
+        if let Some(root) = data_dir {
+            return relative
+                .split('/')
+                .filter(|segment| !segment.is_empty())
+                .fold(root.join("books"), |path, segment| path.join(segment));
+        }
+    }
+    original
 }
 
 /// 开发期备份元数据中的结构标识；不驱动自动迁移，也不递增数据库的 user_version。
@@ -159,9 +181,8 @@ fn validate_current_schema(c: &Connection) -> Result<(), DbError> {
     let reference = Connection::open_in_memory()?;
     reference.execute_batch(SCHEMA)?;
     let object_sql = |conn: &Connection| -> Result<HashMap<String, String>, DbError> {
-        let mut statement = conn.prepare(
-            "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name",
-        )?;
+        let mut statement = conn
+            .prepare("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")?;
         let objects = statement
             .query_map([], |row| {
                 Ok((
@@ -174,7 +195,8 @@ fn validate_current_schema(c: &Connection) -> Result<(), DbError> {
     };
     if object_sql(c)? != object_sql(&reference)? {
         return Err(DbError::InvalidData(
-            "开发数据库结构与当前 SCHEMA 不一致。开发阶段不自动迁移，请先备份后重建，再复制数据。".into(),
+            "开发数据库结构与当前 SCHEMA 不一致。开发阶段不自动迁移，请先备份后重建，再复制数据。"
+                .into(),
         ));
     }
     Ok(())
@@ -291,27 +313,68 @@ impl Db {
         // 开发阶段只创建当前 schema，不做版本迁移：旧库不匹配必须删库重建。
         conn.execute_batch(SCHEMA)?;
         validate_current_schema(&conn)?;
+        if conn.is_autocommit() && conn.path().is_some_and(|path| !path.is_empty()) {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "busy_timeout", 5000)?;
+        }
         Ok(Self {
-            conn: Mutex::new(conn),
-            dirty: std::sync::atomic::AtomicBool::new(false),
+            conn: Arc::new(Mutex::new(conn)),
+            write_seq: Arc::new(AtomicU64::new(0)),
+            synced_seq: Arc::new(AtomicU64::new(0)),
+            books_write_seq: Arc::new(AtomicU64::new(0)),
+            books_synced_seq: Arc::new(AtomicU64::new(0)),
         })
     }
 
-    /// 标记"自上次同步以来有写入"。所有 `insert_*`/`update_*`/`upsert_*`/`delete_*` 走它。
-    /// 上传失败时命令层也会调它把标记放回去，供下次重试。
     pub fn mark_dirty(&self) {
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.write_seq.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// 取走脏标记（读后清零）。同步成功后调用，供 debounce 逻辑判断"要不要传"。
     pub fn take_dirty(&self) -> bool {
-        self.dirty.swap(false, std::sync::atomic::Ordering::Relaxed)
+        self.is_dirty()
     }
 
-    /// 恢复数据库内容后重置脏标记：刚灌进来的数据就是"已同步"的状态。
+    pub fn is_dirty(&self) -> bool {
+        self.write_seq.load(Ordering::Acquire) != self.synced_seq.load(Ordering::Acquire)
+    }
+
+    pub fn write_seq(&self) -> u64 {
+        self.write_seq.load(Ordering::Acquire)
+    }
+
+    pub fn books_write_seq(&self) -> u64 {
+        self.books_write_seq.load(Ordering::Acquire)
+    }
+
+    pub fn books_dirty(&self) -> bool {
+        self.books_write_seq() != self.books_synced_seq.load(Ordering::Acquire)
+    }
+
+    pub fn mark_books_dirty(&self) {
+        self.mark_dirty();
+        self.books_write_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// 只确认上传开始时捕获的序号；其后发生的写入仍保持未同步。
+    pub fn mark_synced(&self, write_target: u64, books_target: u64) {
+        self.synced_seq.fetch_max(write_target, Ordering::AcqRel);
+        if books_target > 0 {
+            self.books_synced_seq
+                .fetch_max(books_target, Ordering::AcqRel);
+        }
+    }
+
+    /// 恢复后的数据库与刚下载的 books 已是同一个远端快照。
     pub fn clear_dirty(&self) {
-        self.dirty
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let write = self.write_seq();
+        self.synced_seq.store(write, Ordering::Release);
+        let books = self.books_write_seq();
+        self.books_synced_seq.store(books, Ordering::Release);
+    }
+
+    pub fn validate_backup_file(path: &Path) -> Result<(), DbError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        validate_current_schema(&conn)
     }
 
     pub fn backup_schema_version() -> i64 {
@@ -436,7 +499,7 @@ impl Db {
         self.with_write(|c| {
             c.execute(
                 "INSERT INTO learning_goals (book_id, weeks, started_date, updated_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(book_id) DO UPDATE SET weeks = excluded.weeks, updated_at = excluded.updated_at",
+                 ON CONFLICT(book_id) DO UPDATE SET weeks = excluded.weeks, started_date = excluded.started_date, updated_at = excluded.updated_at",
                 params![book_id, weeks, updated_at.chars().take(10).collect::<String>(), updated_at],
             )?;
             Ok(())
@@ -471,7 +534,7 @@ impl Db {
                        FROM learning_goals g JOIN books b ON b.id = g.book_id WHERE g.book_id = ?1",
                 params![book_id],
                 |row| {
-                    let completed: i64 = c.query_row("SELECT COUNT(DISTINCT unit_id) FROM goal_completions WHERE book_id = ?1 AND completed_date = date('now','localtime')", params![book_id], |r| r.get(0))?;
+                    let completed: i64 = row.get(6)?;
                     Ok(crate::models::LearningGoal {
                         book_id: row.get(0)?, book_title: row.get(1)?, weeks: row.get(2)?,
                         remaining_units: row.get(3)?, first_remaining_idx: row.get(4)?,
@@ -502,19 +565,16 @@ impl Db {
                         (SELECT MIN(u2.idx) FROM units u2 LEFT JOIN unit_revisions r2 ON r2.unit_id = u2.id
                          WHERE u2.book_id = b.id AND (r2.unit_id IS NULL OR r2.active_first = 1)
                            AND u2.status NOT IN ('done', 'skipped')),
-                        g.started_date
+                        g.started_date,
+                        (SELECT COUNT(DISTINCT unit_id) FROM goal_completions gc WHERE gc.book_id = b.id AND gc.completed_date = date('now','localtime'))
                        FROM learning_goals g JOIN books b ON b.id = g.book_id ORDER BY g.book_id",
             )?;
-            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
             let rows = stmt.query_map([], |row| {
-                let mut g = crate::models::LearningGoal {
+                Ok(crate::models::LearningGoal {
                     book_id: row.get(0)?, book_title: row.get(1)?, weeks: row.get(2)?,
                     remaining_units: row.get(3)?, first_remaining_idx: row.get(4)?,
-                    started_at: row.get(5)?, completed_today: 0,
-                };
-                g.started_at = row.get(5)?;
-                g.completed_today = c.query_row("SELECT COUNT(DISTINCT unit_id) FROM goal_completions WHERE book_id = ?1 AND completed_date = ?2", params![g.book_id,today], |r| r.get(0))?;
-                Ok(g)
+                    started_at: row.get(5)?, completed_today: row.get(6)?,
+                })
             })?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         })
@@ -610,18 +670,6 @@ impl Db {
                         added_at: row.get(3)?,
                     })
                 },
-            )
-            .optional()
-            .map_err(Into::into)
-        })
-    }
-
-    pub fn book_source_path(&self, id: i64) -> Result<Option<String>, DbError> {
-        self.with_conn(|c| {
-            c.query_row(
-                "SELECT source_path FROM books WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
             )
             .optional()
             .map_err(Into::into)
@@ -769,6 +817,7 @@ impl Db {
 
     // ---------- questions ----------
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_question(
         &self,
         unit_id: i64,
@@ -818,13 +867,12 @@ impl Db {
     }
 
     pub fn list_questions(&self, unit_id: i64) -> Result<Vec<QuestionRow>, DbError> {
-        let boundary = self.active_question_boundary(unit_id)?;
         self.with_conn(|c| {
             let mut stmt = c.prepare(
                 "SELECT id, unit_id, qtype, stem, options_json, answer, explanation, knowledge_point
-                 FROM questions WHERE unit_id = ?1 AND id >= ?2 ORDER BY id",
+                 FROM questions WHERE unit_id = ?1 AND id >= COALESCE((SELECT active_from_id FROM quiz_batches WHERE unit_id = ?1), 0) ORDER BY id",
             )?;
-            let rows = stmt.query_map(params![unit_id, boundary], map_question)?;
+            let rows = stmt.query_map(params![unit_id], map_question)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         })
     }
@@ -843,11 +891,10 @@ impl Db {
     }
 
     pub fn count_questions(&self, unit_id: i64) -> Result<i64, DbError> {
-        let boundary = self.active_question_boundary(unit_id)?;
         self.with_conn(|c| {
             let n: i64 = c.query_row(
-                "SELECT COUNT(*) FROM questions WHERE unit_id = ?1 AND id >= ?2",
-                params![unit_id, boundary],
+                "SELECT COUNT(*) FROM questions WHERE unit_id = ?1 AND id >= COALESCE((SELECT active_from_id FROM quiz_batches WHERE unit_id = ?1), 0)",
+                params![unit_id],
                 |row| row.get(0),
             )?;
             Ok(n)
@@ -874,14 +921,13 @@ impl Db {
 
     /// 当前批次每道题最近一次作答是否正确（同题多次作答以最新一次为准；旧批次题不计）。
     pub fn latest_attempts(&self, unit_id: i64) -> Result<HashMap<i64, bool>, DbError> {
-        let boundary = self.active_question_boundary(unit_id)?;
         self.with_conn(|c| {
             let mut stmt = c.prepare(
                 "SELECT a.question_id, a.correct FROM attempts a
                  JOIN questions q ON q.id = a.question_id
-                 WHERE q.unit_id = ?1 AND q.id >= ?2 ORDER BY a.id",
+                 WHERE q.unit_id = ?1 AND q.id >= COALESCE((SELECT active_from_id FROM quiz_batches WHERE unit_id = ?1), 0) ORDER BY a.id",
             )?;
-            let rows = stmt.query_map(params![unit_id, boundary], |row| {
+            let rows = stmt.query_map(params![unit_id], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0))
             })?;
             let mut map = HashMap::new();
@@ -890,6 +936,99 @@ impl Db {
                 map.insert(qid, correct);
             }
             Ok(map)
+        })
+    }
+
+    pub fn insert_quiz_batch(
+        &self,
+        unit_id: i64,
+        drafts: &[crate::llm::QuizDraft],
+        at: &str,
+    ) -> Result<Vec<QuestionRow>, DbError> {
+        self.transaction(|tx| {
+            tx.execute("INSERT INTO quiz_batches(unit_id,active_from_id,retired_at) VALUES(?1,(SELECT COALESCE(MAX(id),0)+1 FROM questions WHERE unit_id=?1),?2) ON CONFLICT(unit_id) DO UPDATE SET active_from_id=excluded.active_from_id,retired_at=excluded.retired_at", params![unit_id, at])?;
+            let mut out = Vec::with_capacity(drafts.len());
+            for d in drafts {
+                let options_json = serde_json::to_string(&d.options).unwrap_or_else(|_| "[]".into());
+                tx.execute("INSERT INTO questions(unit_id,qtype,stem,options_json,answer,explanation,knowledge_point) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![unit_id,d.qtype.as_str(),d.stem,options_json,d.answer,d.explanation,d.knowledge_point])?;
+                out.push(QuestionRow { id: tx.last_insert_rowid(), unit_id, qtype: d.qtype.as_str().into(), stem: d.stem.clone(), options: d.options.clone(), answer: d.answer.clone(), explanation: d.explanation.clone(), knowledge_point: d.knowledge_point.clone() });
+            }
+            tx.execute("UPDATE units SET status=CASE WHEN status IN ('done','skipped') THEN 'reading' ELSE status END, mastery=CASE WHEN status IN ('done','skipped') THEN NULL ELSE mastery END WHERE id=?1", params![unit_id])?;
+            #[cfg(test)]
+            if at == "fault-after-new-quiz" {
+                return Err(DbError::InvalidData("模拟新题入库失败".into()));
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn store_answer(
+        &self,
+        question: &QuestionRow,
+        given_answer: &str,
+        correct: bool,
+        graded_at: &str,
+        due: &str,
+        log_date: &str,
+    ) -> Result<(), DbError> {
+        self.transaction(|tx| {
+            tx.execute("INSERT INTO attempts(question_id,given_answer,correct,graded_at) VALUES(?1,?2,?3,?4)", params![question.id,given_answer,correct as i64,graded_at])?;
+            tx.execute("INSERT INTO learning_log(logged_date,kind) VALUES(?1,'answer')", params![log_date])?;
+            if !correct {
+                let id: Option<i64> = tx.query_row("SELECT id FROM review_items WHERE unit_id=?1 AND knowledge_point=?2 AND question_id IS ?3 LIMIT 1", params![question.unit_id,question.knowledge_point,question.id], |r| r.get(0)).optional()?;
+                if let Some(id) = id {
+                    tx.execute("UPDATE review_items SET reps=0,interval_days=1,due_date=?2,created_from='wrong' WHERE id=?1", params![id,due])?;
+                } else {
+                    tx.execute("INSERT INTO review_items(unit_id,knowledge_point,question_id,ease,interval_days,reps,due_date,created_from) VALUES(?1,?2,?3,2.5,1,0,?4,'wrong')", params![question.unit_id,question.knowledge_point,question.id,due])?;
+                }
+            }
+            let total: i64 = tx.query_row("SELECT COUNT(*) FROM questions WHERE unit_id=?1 AND id>=COALESCE((SELECT active_from_id FROM quiz_batches WHERE unit_id=?1),0)", params![question.unit_id], |r| r.get(0))?;
+            let mut stmt = tx.prepare("SELECT a.question_id,a.correct FROM attempts a JOIN questions q ON q.id=a.question_id WHERE q.unit_id=?1 AND q.id>=COALESCE((SELECT active_from_id FROM quiz_batches WHERE unit_id=?1),0) ORDER BY a.id")?;
+            let rows = stmt.query_map(params![question.unit_id], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)? != 0)))?;
+            let mut latest = HashMap::new();
+            for row in rows { let (id, ok) = row?; latest.insert(id, ok); }
+            drop(stmt);
+            if total > 0 && latest.len() as i64 >= total {
+                let correct = latest.values().filter(|ok| **ok).count() as f64;
+                tx.execute("UPDATE units SET status='done',mastery=?2 WHERE id=?1", params![question.unit_id,correct/total as f64])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn store_review_result(
+        &self,
+        item_id: i64,
+        passed: bool,
+        today: chrono::NaiveDate,
+    ) -> Result<(), DbError> {
+        self.transaction(|tx| {
+            let (reps, ease, interval) = tx
+                .query_row(
+                    "SELECT reps,ease,interval_days FROM review_items WHERE id=?1",
+                    params![item_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, f64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| DbError::InvalidData("未找到该复习项".into()))?;
+            let (reps, ease, interval) =
+                crate::scheduler::next_schedule(reps, ease, interval, passed);
+            let due = crate::scheduler::due_date(today, interval);
+            tx.execute(
+                "UPDATE review_items SET reps=?2,ease=?3,interval_days=?4,due_date=?5 WHERE id=?1",
+                params![item_id, reps, ease, interval, due],
+            )?;
+            tx.execute(
+                "INSERT INTO learning_log(logged_date,kind) VALUES(?1,'review')",
+                params![crate::scheduler::due_date(today, 0)],
+            )?;
+            Ok(())
         })
     }
 
@@ -1362,8 +1501,8 @@ mod tests {
 
         let latest = db.latest_attempts(u).unwrap();
         assert_eq!(latest.len(), 2);
-        assert_eq!(latest[&q1], false);
-        assert_eq!(latest[&q2], true);
+        assert!(!latest[&q1]);
+        assert!(latest[&q2]);
         assert_eq!(db.count_questions(u).unwrap(), 2);
     }
 
@@ -1550,6 +1689,42 @@ mod tests {
     }
 
     #[test]
+    fn cross_platform_book_paths_resolve_at_current_root() {
+        let dir = std::env::temp_dir().join(format!("ai-teacher-book-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("books").join("3").join("unit_0.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "本地正文").unwrap();
+        for stored in [
+            r#"C:\Users\u\AppData\Roaming\app\books\3\unit_0.txt"#,
+            "/var/mobile/Containers/app/books/3/unit_0.txt",
+        ] {
+            let actual = resolve_book_path(Some(&dir), stored);
+            assert_eq!(actual, file);
+            assert_eq!(std::fs::read_to_string(actual).unwrap(), "本地正文");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sequence_ack_does_not_discard_writes_during_upload() {
+        let db = Db::open_in_memory().unwrap();
+        let first = db.write_seq();
+        db.mark_dirty();
+        db.mark_synced(first, 0);
+        assert!(db.is_dirty());
+        let second = db.write_seq();
+        db.mark_synced(second, 0);
+        assert!(!db.is_dirty());
+        db.mark_books_dirty();
+        let book = db.books_write_seq();
+        db.mark_synced(db.write_seq(), 0);
+        assert!(db.books_dirty());
+        db.mark_synced(db.write_seq(), book);
+        assert!(!db.books_dirty());
+    }
+
+    #[test]
     fn fresh_database_uses_current_schema_without_version_markers() {
         let db = Db::open_in_memory().unwrap();
         let version: i64 = db
@@ -1569,7 +1744,8 @@ mod tests {
                  id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, group_title TEXT NOT NULL,
                  unit_ids TEXT NOT NULL, unit_titles TEXT NOT NULL, contents TEXT NOT NULL
              );",
-        ).unwrap();
+        )
+        .unwrap();
         let error = Db::init(conn).err().unwrap().to_string();
         assert!(error.contains("不自动迁移"), "{error}");
     }

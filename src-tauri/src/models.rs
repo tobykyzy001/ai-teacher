@@ -120,7 +120,7 @@ pub struct ConnectionTestResult {
 // 安全约定（勿破）：本结构**绝不会**被打进备份包，也不会随同步上传。
 // 它只存在于本机 <app_data_dir>/config.json 里，与 LlmSettings.api_key 同等待遇。
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebDavSettings {
     /// 是否启用自动同步（写操作后 debounce 上传）；默认关闭，避免用户无预期地占带宽
@@ -134,18 +134,6 @@ pub struct WebDavSettings {
     pub password: String,
     /// 服务器上的子目录名，留空则用默认 REMOTE_DIR
     pub folder: String,
-}
-
-impl Default for WebDavSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            base_url: String::new(),
-            username: String::new(),
-            password: String::new(),
-            folder: String::new(),
-        }
-    }
 }
 
 impl WebDavSettings {

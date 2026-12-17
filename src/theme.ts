@@ -111,8 +111,12 @@ function appleTheme(dark: boolean): GlobalThemeOverrides {
       borderHover: dark
         ? "0.5px solid rgba(84, 84, 88, 0.8)"
         : "0.5px solid rgba(60, 60, 67, 0.4)",
-      borderFocus: "1px solid rgba(175, 82, 222, 0.5)",
-      boxShadowFocus: "0 0 0 3px rgba(175, 82, 222, 0.24)",
+      borderFocus: dark
+        ? "1px solid rgba(255, 255, 255, 0.72)"
+        : "1px solid rgba(29, 29, 31, 0.72)",
+      boxShadowFocus: dark
+        ? "0 0 0 3px rgba(255, 255, 255, 0.24)"
+        : "0 0 0 3px rgba(29, 29, 31, 0.24)",
       color: dark ? "#1C1C1E" : "#FFFFFF",
       colorFocusBackground: dark ? "#1C1C1E" : "#FFFFFF",
     },

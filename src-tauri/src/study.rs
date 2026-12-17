@@ -3,7 +3,6 @@ use crate::{
     db::{Db, UnitRow},
     models::{DailyGoal, SearchHit, Unit},
 };
-use std::path::{Path, PathBuf};
 
 /// Unicode 字符偏移与以 ASCII 为主的大小写不敏感匹配。
 /// 非 ASCII 字符采用 Rust lowercase 映射；偏移始终落在原字符串的 UTF-8 边界上。
@@ -117,19 +116,8 @@ pub fn search_book(db: &Db, book_id: i64, query: &str) -> Result<Vec<SearchHit>,
     };
     let mut hits = Vec::new();
     for row in &rows {
-        let path = if Path::new(&row.content_path).exists() {
-            PathBuf::from(&row.content_path)
-        } else {
-            db.data_dir()
-                .ok()
-                .flatten()
-                .and_then(|root| {
-                    row.content_path
-                        .find("books/")
-                        .map(|index| root.join(&row.content_path[index..]))
-                })
-                .unwrap_or_else(|| PathBuf::from(&row.content_path))
-        };
+        let data_dir = db.data_dir().ok().flatten();
+        let path = crate::db::resolve_book_path(data_dir.as_deref(), &row.content_path);
         let text =
             std::fs::read_to_string(path).map_err(|e| format!("无法读取「{}」：{e}", row.title))?;
         let chapter = chapters
@@ -174,8 +162,25 @@ pub fn daily_goals(db: &Db) -> Result<Vec<DailyGoal>, String> {
     // 与 list_learning_goals 统计 completed_today 用的日期口径保持一致。
     let today_str = today.format("%Y-%m-%d").to_string();
     for goal in db.list_learning_goals().map_err(|e| e.to_string())? {
+        let rows = db.list_unit_rows(goal.book_id).map_err(|e| e.to_string())?;
+        let completed: std::collections::HashSet<i64> = std::collections::HashSet::from_iter(
+            db.goal_completed_units_on(goal.book_id, &today_str)
+                .map_err(|e| e.to_string())?,
+        );
+        // reading 本来就属于当前未完成，不能再因为领读统计加一次；
+        // 仅今日真正 done/skipped 的小节才加回目标分子，保持当日配额不回缩。
+        let remaining_units = rows
+            .iter()
+            .filter(|row| row.status != "done" && row.status != "skipped")
+            .count();
+        let completed_today = rows
+            .iter()
+            .filter(|row| completed.contains(&row.id))
+            .filter(|row| row.status == "done" || row.status == "skipped")
+            .count();
+        let daily_remaining = remaining_units + completed_today;
         let (days_left, target) = daily_target_since(
-            goal.remaining_units,
+            daily_remaining.try_into().unwrap_or(i64::MAX),
             goal.weeks,
             chrono::NaiveDate::parse_from_str(&goal.started_at, "%Y-%m-%d").unwrap_or(today),
             today,
@@ -185,16 +190,9 @@ pub fn daily_goals(db: &Db) -> Result<Vec<DailyGoal>, String> {
             Some(_) => {
                 // 今天已经开始阅读的小节既计入 completed_today，就不能再排进今天的配额：
                 // start_reading 只把 unread 推成 reading，仅靠 status 过滤会把同一节推两遍。
-                let started: std::collections::HashSet<i64> = db
-                    .goal_completed_units_on(goal.book_id, &today_str)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .collect();
-                db.list_unit_rows(goal.book_id)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
+                rows.into_iter()
                     .filter(|u| u.status != "done" && u.status != "skipped")
-                    .filter(|u| !started.contains(&u.id))
+                    .filter(|u| !completed.contains(&u.id))
                     .take(
                         usize::try_from(target.saturating_sub(goal.completed_today))
                             .unwrap_or(usize::MAX),

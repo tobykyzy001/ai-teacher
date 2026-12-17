@@ -186,6 +186,11 @@ const router = useRouter();
 const message = useMessage();
 const library = useLibraryStore();
 
+async function notifyThinking(): Promise<void> {
+  const notice = await api.takeThinkingNotice().catch(() => null);
+  if (notice) message.warning(notice);
+}
+
 const all = ref<WrongQuestion[]>([]);
 const loading = ref(false);
 const error = ref<string | null>(null);
@@ -288,12 +293,13 @@ async function onPracticeSubmit(): Promise<void> {
     attempted.value = true;
     if (practiceResult.value.correct) {
       message.success("回答正确，该错题已标记为已解决");
-      practiceShow.value = false;
+      // 保留弹窗，让简答题的点评与参考答案也可读；关闭后才刷新列表。
     }
   } catch (e) {
     message.error(`提交答案失败：${errText(e)}`);
   } finally {
     grading.value = false;
+    await notifyThinking();
   }
 }
 
